@@ -60,32 +60,18 @@ document.addEventListener('submit',e=>{
   document.addEventListener('visibilitychange',()=>{if(!document.hidden)schedule(0);});
   schedule(400);
 })();
-// §2（Review 26.10.12）确认改快照：confirmedByGroup[gid] = 用户确认差异那一刻的
-// 已选 key 有序快照。审阅页载入时从服务端草稿恢复（webui.py 审阅页内联脚本），
-// confirmDiff 写入、setTile 在选择实际变化时清空——选择一变原确认即失效。
-var confirmedByGroup={};
+// 勾选状态切换（产品决策 2026-10-14：组内差异不再强制确认，确认机制已移除；
+// 无实际变化早退保留——不触发无意义的草稿保存）。
 function setTile(tile,on){
   if(tile.classList.contains('prot'))return;
   const cb=tile.querySelector('input');
-  if(cb.checked===on)return;  // §2：无实际变化——不触发保存，也不作废已有确认
-  const card=tile.closest('.card');
+  if(cb.checked===on)return;
   cb.checked=on;
   tile.classList.toggle('sel',on);
   const st=tile.querySelector('[data-st]');
   if(st){st.textContent=on?'待清理':'保留';st.className='badge corner '+(on?'b-err':'b-ok');}
   const btn=tile.querySelector('.pickbtn');
   if(btn){btn.textContent=on?'改为保留':'标记待清理';btn.setAttribute('aria-pressed',on?'true':'false');}
-  if(card&&card.dataset.confirmed==='1'){
-    // §2「选择一变化，原差异确认即失效」：清确认快照 + 标记回退 + 差异提示条
-    // 从「已确认」切回「需重新确认」。已确认组由服务端双渲染 data-state=ok /
-    // pending 两个 .diffnote（后者隐藏），这里只切可见性；未确认组本就停在
-    // 待确认态，无需处理。
-    card.dataset.confirmed='0';
-    delete confirmedByGroup[card.dataset.gid];
-    const ok=card.querySelector('.diffnote[data-state=ok]'),pend=card.querySelector('.diffnote[data-state=pending]');
-    if(ok)ok.style.display='none';
-    if(pend)pend.style.display='';
-  }
   if(typeof vdMarkDirty==='function')vdMarkDirty();  // 审阅页：选择变化进草稿（§四D）；其他页面无此函数
 }
 // §三.3「点击画面进入比较，不兼任删除勾选」：勾选只由 tile 内显式按钮承担
@@ -95,20 +81,6 @@ function togglePick(btn){
   const card=tile.closest('.card');
   if(card&&card.dataset.skip==='1')return;  // 已跳过的组不参与本次清理，不响应勾选
   setTile(tile,!tile.querySelector('input').checked);
-}
-// §三.3「存在差异时在该组内明确确认」+ §2 快照语义：确认状态存草稿
-// ent.confirmed = 确认时刻的已选 key 快照（不是"曾经确认过"的布尔）；之后任何
-// 选择变化（setTile）都会清空快照并要求重新确认；提交校验 clean ⊆ confirmed。
-function confirmDiff(btn){
-  const card=btn.closest('[data-gid]');
-  const clean=[...card.querySelectorAll('.tile input[type=checkbox]:checked')].map(cb=>cb.value);
-  if(!clean.length)return;
-  confirmedByGroup[card.dataset.gid]=clean.slice();  // §2：确认=此刻已选 key 的有序快照
-  card.dataset.confirmed='1';
-  btn.textContent='已确认差异，可提交';
-  const ok=card.querySelector('.diffnote[data-state=ok]');  // 曾确认过的组带双提示条：切回「已确认」态
-  if(ok){ok.style.display='';const pend=card.querySelector('.diffnote[data-state=pending]');if(pend)pend.style.display='none';}
-  if(typeof vdMarkDirty==='function')vdMarkDirty();
 }
 // 完全相同文件的批量建议（Review 26.10.12 §三.3/P0）：初次进入不选中任何
 // 清理项；用户点「应用建议」才按服务端建议批量勾选。clean=标记待清理，
@@ -127,4 +99,44 @@ function applySuggest(gid){
 }
 function clearPicks(scope){
   (scope||document).querySelectorAll('.tile').forEach(t=>setTile(t,false));
+}
+// 画面相似组的批量标记（真机验收 26.10.14 反馈1）：按列表顺序保留第一份
+// 可选成员，其余全部预勾选待清理——只是代替逐个点击，安全门槛不变（受保护
+// 副本不可勾、每组至少保留一份、计划预演与执行终检照旧）。
+function markKeepFirst(card){
+  let kept=false,marked=0;
+  card.querySelectorAll('.tile').forEach(function(tile){
+    if(tile.classList.contains('prot'))return;
+    if(!kept){kept=true;return;}
+    const cb=tile.querySelector('input');
+    if(cb&&!cb.checked){setTile(tile,true);marked++;}
+  });
+  return {kept:kept,marked:marked};
+}
+function batchMarkVisual(btn){
+  const card=btn.closest('.card[data-gid]');
+  if(!card)return;
+  const r=markKeepFirst(card);
+  if(!r.kept)alert('本组没有可批量标记的成员');
+}
+// 全局批量（真机验收 2026-10-14 补充反馈）：一次标记所有画面相似组——每组
+// 各保留第一份（列表顺序），其余全部标记待清理；作用于当前筛选结果里的全部
+// 相似组卡片，翻页后可再次点击补标记。
+function batchMarkAllVisual(){
+  let groups=0,marked=0;
+  document.querySelectorAll('.card[data-gid][data-kind="visual"]').forEach(function(card){
+    const r=markKeepFirst(card);
+    if(r.kept)groups++;
+    marked+=r.marked;
+  });
+  if(!groups){alert('当前页面没有画面相似组可批量标记');return;}
+}
+// 缩略图/预览帧加载失败降级（真机验收 26.10.14 反馈3）：换成灰底占位，
+// 不留裂图；根因（记录在册但文件已丢失的缩略图）由扫描时的自愈重生成修复。
+function vdThumbFail(img){
+  img.onerror=null;
+  img.src='data:image/svg+xml,'+encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180">'+
+    '<rect width="100%" height="100%" fill="#e5e7eb"/>'+
+    '<text x="50%" y="50%" fill="#9ca3af" font-size="13" text-anchor="middle" dominant-baseline="middle">无缩略图（重新扫描后恢复）</text></svg>');
 }

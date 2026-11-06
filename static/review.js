@@ -1,6 +1,6 @@
 // static/review.js —— 审阅页草稿串行保存（Review 26.10.12 §3：草稿保存竞态）。
 // 页面只注入 JSON 配置 <script type=application/json id=vd-review-cfg>
-// （{"scan","rev","csrf","px","confirmed"}），保存逻辑全在本文件（X1 先例同 app.js）。
+// （{"scan","rev","csrf","px"}），保存逻辑全在本文件（X1 先例同 app.js）。
 // 状态机（§3）：editSeq/savedSeq 双编辑序号——任何选择变化 editSeq++；
 // saveLatest() 串行循环在 savedSeq<editSeq 时提交当次快照，成功后只推进
 // savedSeq=submittedSeq 并继续；dirty 恒等于 savedSeq!==editSeq，飞行中旧请求的
@@ -12,8 +12,6 @@ var VD_SCAN=(VD_REVIEW_CFG&&VD_REVIEW_CFG.scan)||'',
     VD_CSRF=(VD_REVIEW_CFG&&VD_REVIEW_CFG.csrf)||'',
     VD_PX=(VD_REVIEW_CFG&&VD_REVIEW_CFG.px)||'';
 var vdRev=(VD_REVIEW_CFG&&VD_REVIEW_CFG.rev)||0;
-// §2（Review 26.10.12）：确认快照随草稿恢复（app.js 声明全局，此处赋值）
-confirmedByGroup=(VD_REVIEW_CFG&&VD_REVIEW_CFG.confirmed)||{};
 var editSeq=0,savedSeq=0,vdLoop=null,vdErr=null,vdTimer=null,vdFrozen=false;
 function vdDirty(){return savedSeq!==editSeq;}
 function vdPaint(msg){
@@ -32,10 +30,9 @@ function vdCollect(){
     card.querySelectorAll('.tile input[type=checkbox]').forEach(function(cb){
       if(cb.checked){clean.push(cb.value);}
     });
-    // §2（Review 26.10.12）：confirmed 只读确认时刻的快照（页面载入从草稿恢复、
-    // confirmDiff 写入、setTile 在选择实际变化时清空）——绝不用当前 clean 现生成，
-    // 否则选择一变确认仍随勾选自动跟进而形同虚设。
-    out[card.dataset.gid]={clean:clean,confirmed:confirmedByGroup[card.dataset.gid]||[],skip:card.dataset.skip==='1',
+    // 产品决策 2026-10-14：组内差异不再强制确认，confirmed 机制已移除——
+    // 草稿只携带勾选与跳过（服务端 save_draft 对缺省 confirmed 容忍）。
+    out[card.dataset.gid]={clean:clean,skip:card.dataset.skip==='1',
       skip_reason:card.dataset.skipReason||''};
   });
   return out;

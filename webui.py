@@ -63,22 +63,13 @@ MAX_BODY_BYTES = 4 * 1024 * 1024
 _CSRF_TOKEN = secrets.token_hex(32)
 _POST_FORM_RE = re.compile(r"(<form\b[^>]*\bmethod=post\b[^>]*>)")
 
-# --- 清理执行入口禁用（Review 26.10.12 §四A/§五）--------------------------
-# 本块只是体验层提示：真实安全门禁在引擎层 videodedupe.require_cleanup_available
-# （无条件拒绝真实删除），即使这里的开关被误翻、POST 直达 v.apply 也删不掉。
-# 系统回收站接入尚未在 fnOS 真机验证，而现有执行路径是永久删除（unlink），
-# 与「清理必须可恢复」的产品边界不符。结果可恢复性得到平台验证之前（阶段 5
-# 翻转 CLEANUP_VERIFIED；中间阶段不得顺手打开）：
-# - 计划确认页只读展示清单，不渲染执行表单；
-# - POST /apply 一律拒绝且不占用任务；
-# - 不启用替代删除路径，文案不宣称可恢复。
-# ponytail: 单一布尔开关 + 一组文案，验证通过后翻转即恢复；不做多后端配置体系。
-# 文案口径：被禁用的执行路径确为「直接永久删除、不进系统回收站」——如实描述，仍准确。
-CLEANUP_VERIFIED = False
-CLEANUP_DISABLED_TITLE = "清理执行待平台验证，暂不可用"
-CLEANUP_DISABLED_REASON = ("<li>当前的删除执行是<strong>直接永久删除</strong>，不进入系统回收站；</li>"
-                           "<li>系统回收站接入（恢复语义与文件身份保护）尚未在飞牛真机完成验证；</li>"
-                           "<li>验证通过前不开放清理执行，也不提供替代删除路径。</li>")
+# --- 清理执行入口（2026-10-23 产品决策放行；Review 26.10.12 §四A 阶段 0 结论）--
+# 阶段 0 真机验证确认系统回收站对第三方应用不可达（web API file.rm 即永久
+# 删除、无移入回收站端点），用户决策：清理以永久删除为正式机制，回收站列入
+# 备选（docs/BACKLOG.md）。引擎层唯一门禁 videodedupe.require_cleanup_available
+# 同步放行——安全边界始终在引擎（Linux 限制/confirm=计划号/计划即合同/原子
+# 暂存/journal/执行终检）。Web 入口不再单独设开关；将来接入回收站时翻转引擎
+# 门禁并升级计划版本即可（BACKLOG.md）。
 
 
 def _icon(inner, cls="ic"):
@@ -1123,14 +1114,6 @@ document.querySelectorAll('form[data-scan-scope]').forEach(f => f.addEventListen
             except ValueError:
                 page = 1
             page_groups = shown[(page - 1) * self.REVIEW_PAGE_SIZE:page * self.REVIEW_PAGE_SIZE]
-            # §2（Review 26.10.12）：确认快照随页面恢复——本页各已确认组从草稿取回
-            # 确认时刻的 key 快照（不要求 clean ⊆ confirmed；失效快照原样带回，
-            # 提交前校验按 clean ⊆ confirmed 拦截）。
-            conf_snap = {}
-            for g in page_groups:
-                snap = (draft["groups"].get(g["gid"]) or {}).get("confirmed") or []
-                if snap:
-                    conf_snap[g["gid"]] = list(snap)
             # 超大分组不全量加载（§四D/P2）：默认每组只取前 N 个成员；?full=<gid>
             # 的组展开全部。旧库行没有持久化建议时需全组成员现算建议（一次性）。
             wanted, full_param = set(), self._qp(qs, "full")
@@ -1236,6 +1219,12 @@ document.querySelectorAll('form[data-scan-scope]').forEach(f => f.addEventListen
             group_btns = ""
             if not live_mode:  # 只读预览不带比较/建议/勾选交互（比较页依赖完成态数据）
                 group_btns = f"<a class='btn ghost sm' href='{compare_url}'>并排比较</a> "
+                if g["kind"] != "exact":
+                    # 真机验收 26.10.14 反馈1：画面相似组也能批量处理——保留
+                    # 第一份、其余预勾选待清理；差异确认门槛照旧，不绕过。
+                    group_btns += ("<button type=button class='btn ghost sm' onclick='batchMarkVisual(this)' "
+                                   "title='按列表顺序保留第一份，其余标记待清理；有差异的组仍需在并排比较页确认'>"
+                                   "批量标记：保留第一份</button> ")
                 if s["clean"]:
                     group_btns += (f"<button type=button class='btn ghost sm' onclick='applySuggest(\"{gid}\")'>"
                                    "应用本组建议</button>")
@@ -1245,26 +1234,13 @@ document.querySelectorAll('form[data-scan-scope]').forEach(f => f.addEventListen
                                f"{'取消跳过' if skip else '跳过本组'}</button>")
             skip_badge = (f"<span class='badge b-warn skip-badge' style='{'display:none' if not skip else ''}'>"
                           "已跳过 · 本组不参与本次清理</span>")
-            # §三.3 组内差异确认状态：clean ⊆ confirmed 才算已确认（改动选择需再确认）。
-            # 差异提示用已加载成员的元数据零 IO 现算（超大组截断预览时可能不全，
-            # post_plan 的提交前校验会按全组兜底）。
-            confirmed_ok = bool(clean) and clean <= set(ent.get("confirmed") or [])
+            # 组内差异提示（产品决策 2026-10-14：不再强制确认——提示保留、
+            # 门槛移除）。差异用已加载成员的元数据零 IO 现算（超大组截断预览
+            # 时可能不全，仅供提示）。
             g_notes = v.media_diff_notes([m.get("meta") or {} for m in members])
             if clean and g_notes:
-                notes_txt = '、'.join(g_notes)
-                pend_inner = (f"{ICONS_S['bulb']} 本组存在 {notes_txt} 差异："
-                              "提交清理清单前需<a href='" + compare_url + "'>并排比较</a>核对差异，"
-                              "并<button type=button class='btn sm' onclick='confirmDiff(this)'>确认待清理选择</button>"
-                              "（确认前无法提交）。")
-                if confirmed_ok:
-                    # §2（Review 26.10.12）：已确认组双渲染「已确认 + 隐藏的需再确认」
-                    # 两条提示——页面内选择一变，setTile 就地切回待确认态并重新给出
-                    # 确认入口（只切可见性，不在 JS 里重建 HTML）。
-                    diff_html = (f"<div class=diffnote data-state=ok>{ICONS_S['check']} 本组存在 {notes_txt} 差异，"
-                                 "你已确认过当前待清理选择。<a href='" + compare_url + "'>重新核对</a></div>"
-                                 f"<div class=diffnote data-state=pending style='display:none'>{pend_inner}</div>")
-                else:
-                    diff_html = f"<div class=diffnote data-state=pending>{pend_inner}</div>"
+                diff_html = (f"<div class=diffnote>{ICONS_S['bulb']} 本组存在 {'、'.join(g_notes)} 差异"
+                             "（语言/字幕/剪辑版本可能不同），清理前建议<a href='" + compare_url + "'>并排比较</a>核对。</div>")
             else:
                 diff_html = ""
             advice = []
@@ -1279,11 +1255,14 @@ document.querySelectorAll('form[data-scan-scope]').forEach(f => f.addEventListen
                 advice.append(f"{ICONS_S['bulb']} 不做批量建议：{html.escape(skipinfo['reason'])}"
                               f"（涉及 {names_of(skipinfo['members'])}）。")
             if s["manual"]:
-                advice.append(f"其余 {len(s['manual'])} 个画面相似但内容不同的版本不参与批量建议，请逐项比较后手动标记。")
+                advice.append(f"其余 {len(s['manual'])} 个画面相似但内容不同的版本不做字节级批量建议，"
+                              "可点「批量标记：保留第一份」预勾选或逐项手动标记。")
             if not advice:
-                advice.append("画面相似候选：分辨率、音轨、字幕或剪辑版本可能不同，请逐项比较后手动标记；本组不做批量建议。")
-            parts.append(f"<div class=card data-gid='{html.escape(gid)}' data-skip='{1 if skip else 0}'"
-                         f" data-confirmed='{1 if confirmed_ok else 0}'"
+                advice.append("画面相似候选：分辨率、音轨、字幕或剪辑版本可能不同，可点「批量标记：保留第一份」"
+                              "先勾选（底部还有全部相似组的一次性批量标记），或逐项手动标记；"
+                              "组内差异会以提示条标注，建议清理前并排比较核对。")
+            parts.append(f"<div class=card data-gid='{html.escape(gid)}' data-kind='{g['kind']}'"
+                         f" data-skip='{1 if skip else 0}'"
                          f" data-skip-reason='{html.escape(str(ent.get('skip_reason') or ''), True)}'>"
                          f"<div class=g-head><h3>{kind_badge} {head_extra}</h3>{skip_badge}<span class=grow></span>"
                          + group_btns +
@@ -1299,7 +1278,8 @@ document.querySelectorAll('form[data-scan-scope]').forEach(f => f.addEventListen
                     other = next(m for m in members if m is not item and m.get("vhash"))
                     distance = round(sum(v.hamming(x, y) for x, y in zip(item["vhash"], other["vhash"])) / len(v.FRAME_POSITIONS), 1)
                 compare_url = f"{self.px}/compare?scan={scan_id}&gid={html.escape(gid)}"
-                thumb = (f"<img src='{self.px}/thumb?scan={scan_id}&f={html.escape(k)}' loading=lazy alt='点击进入并排比较'>"
+                thumb = (f"<img src='{self.px}/thumb?scan={scan_id}&f={html.escape(k)}' loading=lazy "
+                         "onerror='vdThumbFail(this)' alt='点击进入并排比较'>"
                          if item.get("thumb") else "<div class=thumb-blank></div>")
                 # §三.3/P0：默认全部保留（不预选）；状态从服务端草稿恢复（§四D）。
                 # 画面/名称是进入比较页的链接；勾选由 pickbtn 显式承担，不兼任。
@@ -1363,6 +1343,8 @@ document.querySelectorAll('form[data-scan-scope]').forEach(f => f.addEventListen
                          f"<input type=hidden name=draft_rev value='{draft['rev']}'>"
                          "<button class='btn big' id=plan-btn>下一步：生成清理计划（先预演，不会删除）</button></form> "
                          "<button type=button class='btn ghost' onclick='applySuggest()'>应用建议</button> "
+                         "<button type=button class='btn ghost' onclick='batchMarkAllVisual()' "
+                         "title='所有画面相似组各保留第一份（列表顺序），其余全部标记待清理'>批量标记相似组</button> "
                          "<button type=button class='btn ghost' onclick='clearPicks()'>全部取消勾选</button> "
                          f"<span id=draft-st class='badge b-ok'>草稿已保存（修订 {draft['rev']}）</span>"
                          "<span class=hint>选择自动保存为本次扫描的草稿；<b>草稿未保存或保存失败时无法提交</b>。"
@@ -1372,11 +1354,11 @@ document.querySelectorAll('form[data-scan-scope]').forEach(f => f.addEventListen
             self.page("".join(parts), active="review")
             return
         # 草稿自动保存脚本在 static/review.js（§3 串行保存/编辑序号，X1 先例同
-        # app.js）；页面只注入 JSON 配置（扫描号/草稿修订/CSRF/前缀/确认快照）。
+        # app.js）；页面只注入 JSON 配置（扫描号/草稿修订/CSRF/前缀）。
         # 修订号由脚本随每次保存推进，生成计划前先等串行保存完成再提交（draft_rev）。
         parts.append("<script type=application/json id=vd-review-cfg>"
                      + json.dumps({"scan": scan_id, "rev": draft["rev"], "csrf": _CSRF_TOKEN,
-                                   "px": self.px, "confirmed": conf_snap},
+                                   "px": self.px},
                                   ensure_ascii=False).replace("</", "<\\/") + "</script>"
                      f"<script src='{self.px}/static/review.js'></script>")
         self.page("".join(parts), active="review")
@@ -1541,12 +1523,17 @@ document.querySelectorAll('form[data-scan-scope]').forEach(f => f.addEventListen
             self.page("<h1>参数不完整</h1><p class=hint>请从审阅页点击画面进入比较。</p>", status=404, active="review")
             return
         cfg = self.cfg()
+        # 真机验收 26.10.14 反馈2：默认并排上限防超大组一屏塞爆，但隐藏成员
+        # 会让整组确认停用、提交前校验又要求确认——死锁。?full=1 展开全部
+        # 成员并排核对（帧图懒加载），展开后确认恢复可用。
+        expand_full = self._qp(qs, "full") == "1"
         with v.state(cfg, exclusive=False) as db:
             groups = v.load_groups(db, scan_id)
             group = next((g for g in groups if g["gid"] == gid), None)
             draft = v.load_draft(db, cfg, scan_id)
             truncated = len(group["members"]) > self.COMPARE_MAX_MEMBERS if group else False
-            keys = group["members"][:self.COMPARE_MAX_MEMBERS] if group else []
+            keys = (group["members"] if expand_full
+                    else group["members"][:self.COMPARE_MAX_MEMBERS]) if group else []
             captured = v.load_files(db, cfg, scan_id, set(keys)) if keys else {}
         if group is None:
             self.page("<h1>分组不存在</h1><p class=hint>该组不在本次扫描结果中；请回审阅页重新进入。</p>", status=404, active="review")
@@ -1555,7 +1542,6 @@ document.querySelectorAll('form[data-scan-scope]').forEach(f => f.addEventListen
         cmp_data = v.compare_rows(cfg, members)
         ent = draft["groups"].get(gid) or {}
         clean = sorted(ent.get("clean") or [])
-        confirmed = set(ent.get("confirmed") or [])
         notes = cmp_data["notes"]
         kind_badge = ("<span class='badge b-ok'>内容完全一致</span>" if group["kind"] == "exact"
                       else "<span class='badge b-warn'>画面相似 · 请确认是同一内容</span>")
@@ -1583,25 +1569,20 @@ document.querySelectorAll('form[data-scan-scope]').forEach(f => f.addEventListen
         else:
             parts.append("<div class=card><h3>本组各版本参数一致</h3>"
                          "<p class=hint>分辨率、时长、编码、帧率、大小、音轨、字幕均相同。</p></div>")
-        # 需额外确认（notes 非空）单独驱动确认卡，与上面的差异展示互不合并
+        # 音轨/字幕/时长差异卡（产品决策 2026-10-14：不再强制确认——纯提示，
+        # 不阻断清理计划与后续动作；截断大组仍给「展开全部」核对入口）
         if notes:
-            confirmed_now = bool(clean) and set(clean) <= confirmed
-            badge = ("<span class='badge b-ok'>差异已确认</span>" if confirmed_now
-                     else "<span class='badge b-warn'>差异未确认</span>")
-            detail = " 本组当前没有待清理项。" if not clean else (
-                f" 当前待清理 {len(clean)} 项" + ("。" if confirmed_now else "——确认后才可提交清理清单。") + badge)
+            detail = " 本组当前没有待清理项。" if not clean else f" 当前待清理 {len(clean)} 项。"
             if hidden_selected:
-                btn = ""
-                detail += (f" 本组待清理选择中有 {len(hidden_selected)} 个成员不在本页展示"
-                           f"（比较视图最多并排 {self.COMPARE_MAX_MEMBERS} 个），无法在本页核对它们的差异——"
-                           "整组确认已停用：请回审阅页展开查看并逐项核对，或调整待清理选择。")
-            else:
-                btn = "" if (confirmed_now or not clean) else \
-                    " <button type=button class='btn sm' onclick='vdConfirmCompare(this)'>我已核对差异，确认待清理选择</button>"
-            parts.append(f"<div class='card' data-gid='{html.escape(gid)}' data-confirmed='{1 if confirmed_now else 0}'>"
-                         f"<h3>本组存在{'、'.join(notes)}差异，需确认</h3>"
-                         "<p class=hint>请逐帧、逐项核对各版本在这些维度上的不同后再决定清理。"
-                         f"{detail}{btn}</p></div>")
+                detail += (f" 另有 {len(hidden_selected)} 个待清理成员不在本页展示"
+                           f"（比较视图最多并排 {self.COMPARE_MAX_MEMBERS} 个）——可"
+                           f"<a href='{self.px}/compare?scan={scan_id}&gid={html.escape(gid)}&full=1'>"
+                           f"展开全部 {len(group['members'])} 个成员并排核对</a>（帧图懒加载）。")
+            parts.append(f"<div class='card' data-gid='{html.escape(gid)}'>"
+                         f"<h3>本组存在{'、'.join(notes)}差异</h3>"
+                         "<p class=hint>各版本在这些维度上不同（语言/字幕/剪辑版本可能不一样），"
+                         "清理前建议逐帧、逐项核对——差异不阻止提交清理清单。"
+                         f"{detail}</p></div>")
         # 五帧同步切换（§三.3：10%~90% 五个相对位置 + 各自实际时间）。
         # §四C 生成移出 GET：预览画面不随页面自动生成——缓存缺失的成员给出
         # 显式「生成预览画面」按钮（POST /preview/generate，一次生成五帧）。
@@ -1641,7 +1622,7 @@ document.querySelectorAll('form[data-scan-scope]').forEach(f => f.addEventListen
                     continue
                 cells.append(f"<div class=framecell><div class=who title='{html.escape(item['rel'])}'>{who}</div>"
                              f"<img src='{self.px}/preview?scan={scan_id}&f={html.escape(k)}&p={pos}' loading=lazy "
-                             f"alt='{who} 在 {t} 的画面' width=640 height=360>"
+                             f"onerror='vdThumbFail(this)' alt='{who} 在 {t} 的画面' width=640 height=360>"
                              f"<div class=t>{int(pos * 100)}% 位置 · 实际时间 {t}</div></div>")
             cls = "framerow on" if pos == 0.5 else "framerow"
             parts.append(f"<div class='{cls}' data-row='{pos}'>" + "".join(cells) + "</div>")
@@ -1664,9 +1645,11 @@ document.querySelectorAll('form[data-scan-scope]').forEach(f => f.addEventListen
         parts.append("</table></div>"
                      "<p class=hint>高亮行表示各版本在该项上不一致。本页不提供质量评分或相似百分比——"
                      "分辨率、码率、算法指纹距离都不能代表哪个版本更好。</p></div>")
-        if truncated:
+        if truncated and not expand_full:
             parts.append(f"<p class=hint>本组共 {len(group['members'])} 个文件，比较视图最多并排 "
-                         f"{self.COMPARE_MAX_MEMBERS} 个；其余成员请回审阅页展开查看。</p>")
+                         f"{self.COMPARE_MAX_MEMBERS} 个；"
+                         f"<a href='{self.px}/compare?scan={scan_id}&gid={html.escape(gid)}&full=1'>展开全部成员</a>"
+                         "（帧图懒加载）。</p>")
         parts.append(f"<p><a class='btn big' href='{self.px}/review?scan={scan_id}'>返回审阅（勾选与已确认的差异都保留）</a> "
                      f"<a class='btn ghost' href='{self.px}/'>返回概览</a></p>")
         # 比较页脚本：帧 tab 切换 + 差异确认写回草稿（与审阅页同一修订协议）
@@ -1690,22 +1673,6 @@ document.querySelectorAll('form[data-scan-scope]').forEach(f => f.addEventListen
                      "        :'生成失败：'+(res.j&&res.j.error||'请刷新页面后重试'));\n"
                      "    })\n"
                      "    .catch(()=>{btn.disabled=false;btn.textContent=orig;alert('网络错误，未能生成预览');});\n"
-                     "}\n"
-                     "function vdConfirmCompare(btn){\n"
-                     f"  var clean={json.dumps(clean, ensure_ascii=False).replace('</', '<\\\\/')};\n"
-                     "  if(!clean.length)return;\n"
-                     "  var gid=btn.closest('[data-gid]').dataset.gid;\n"
-                     "  var ent={};ent[gid]={clean:clean,confirmed:clean,skip:false};\n"
-                     "  var body=new URLSearchParams({csrf:VD_CSRF,scan:VD_SCAN,rev:String(VD_REV),draft:JSON.stringify(ent)});\n"
-                     "  fetch('" + self.px + "/draft',{method:'POST',"
-                     "headers:{'Content-Type':'application/x-www-form-urlencoded;charset=UTF-8'},body:body.toString()})\n"
-                     "    .then(r=>r.json().then(j=>({ok:r.ok,j:j})))\n"
-                     "    .then(res=>{\n"
-                     "      if(res.ok){VD_REV=res.j.rev;btn.textContent='已确认差异，可提交';"
-                     "btn.closest('[data-gid]').dataset.confirmed='1';return;}\n"
-                     "      alert('保存失败：'+(res.j&&res.j.error||'请刷新页面后重试'));\n"
-                     "    })\n"
-                     "    .catch(()=>alert('网络错误，未能保存确认'));\n"
                      "}\n"
                      "</script>")
         self.page("".join(parts), active="review")
@@ -1840,8 +1807,11 @@ document.querySelectorAll('form[data-scan-scope]').forEach(f => f.addEventListen
                 return
             # §三.3 提交前校验（同步、用扫描记录快速核对；v.plan 逐文件复核仍是权威）：
             # 1) 每个待清理文件必须有仍被保留的直接匹配对象（pair_match 与扫描同口径，
-            #    连通组 A≈B≈C 不代表 A≈C）；2) 组内存在差异时必须已明确确认；
-            # 3) 跳过的组必须已说明原因。不满足即拒绝，提前给出可处理的修正指引。
+            #    连通组 A≈B≈C 不代表 A≈C）；2) 跳过的组必须已说明原因。
+            # 组内音轨/字幕/时长差异的强制确认已按产品决策移除（真机验收
+            # 2026-10-14 反馈2：差异保留提示但不阻断清理计划与后续动作；
+            # 安全不变量不受影响——受保护副本、每组保留一份、预演默认与
+            # 执行终检均在）。
             problems = [gid for gid, ent in draft["groups"].items()
                         if ent.get("skip") and not (ent.get("skip_reason") or "").strip()]
             problems = ["跳过的组需要先说明原因（审阅页「跳过本组」时可填写）: " + "、".join(problems[:5])] if problems else []
@@ -1860,8 +1830,6 @@ document.querySelectorAll('form[data-scan-scope]').forEach(f => f.addEventListen
                         if not any(v.pair_match(captured[k], kept) for kept in keepers):
                             problems.append(f"{g['gid']} 的 {k}: 没有仍被保留的直接匹配对象"
                                             "（画面相似组按链式归组，不保证两两相似），请把它改为保留或另选保留对象")
-                    if v.compare_rows(cfg, members)["notes"] and not clean <= set(ent.get("confirmed") or []):
-                        problems.append(f"{g['gid']}: 组内存在音轨/字幕/时长差异，请先在该组的并排比较页核对并确认待清理选择")
             except (v.Unsafe, OSError, ValueError, KeyError) as e:
                 # 任务已占用：校验途中失败必须终结任务行，不能留下悬挂的 running
                 tasks.finish(cfg, tasks.FAILED, error=str(e)[:500], task_id=task["id"])
@@ -2004,15 +1972,29 @@ document.querySelectorAll('form[data-scan-scope]').forEach(f => f.addEventListen
             plan_id = result.get("plan_id", "")
             delete_files = result.get("delete_files", 0)
             logical_bytes = result.get("logical_bytes", 0)
+            skipped = result.get("skipped") or {}
             preview = _PLAN_PREVIEW.get(plan_id)  # None=不在本进程（重启后首看）
             scan_id = task.get("scan_id") or ""
         else:
             plan_id = persisted["plan_id"]
             delete_files = persisted.get("delete_files", 0)
             logical_bytes = persisted.get("logical_bytes", 0)
+            skipped = persisted.get("skipped") or {}
             preview = None  # 旧版 progress 恢复：预演明细不在本进程，不重放
             scan_id = ""
         mb = logical_bytes / 2**20
+        # 真机验收 26.10.14：用户自行删改媒体库后未纳入计划的文件/组如实列出
+        # （生成计划按单文件降级，不再整轮报错）
+        skip_lines = [f"文件 {html.escape(str(s.get('file')))}：{html.escape(str(s.get('reason')))}"
+                      for s in (skipped.get("files") or [])] + \
+                     [f"整组 {html.escape(str(s.get('group')))}：{html.escape(str(s.get('reason')))}"
+                      for s in (skipped.get("groups") or [])]
+        skipped_html = ""
+        if skip_lines:
+            skipped_html = (f"<div class=card><h3>{ICONS_S['bulb']} 有 {len(skip_lines)} 项因文件已不存在或已变化未纳入计划</h3>"
+                            "<ul class=plain>" + "".join(f"<li>{line}</li>" for line in skip_lines[:8]) +
+                            ("</ul><p class=hint>这些文件无需清理或无法再核对，重新扫描后可重新评估。</p>" if len(skip_lines) <= 8
+                             else f"</ul><p class=hint>…等共 {len(skip_lines)} 项；重新扫描后可重新评估。</p>") + "</div>")
         # §三.4/P1 确认页清单：保留/清理文件与所在文件夹、差异注意点直接展示，
         # 不再只给数量与技术预演；用户在最重要的确认环节能看到具体决定。
         listing = self._plan_listing_html(cfg, plan_id) if cfg else ""
@@ -2027,21 +2009,19 @@ document.querySelectorAll('form[data-scan-scope]').forEach(f => f.addEventListen
             preview_html = (f"<p><b>预演未完成</b>：{html.escape(str(preview.get('error') or ''))}</p>"
                             "<p class=hint>计划清单本身已生成；执行删除前仍会逐文件完整校验。</p>")
             verified_note = "清单已生成；预演核对未完成"
-        # §四A/§五：执行入口在回收站接入通过真机验证前保持禁用；清单展示照常。
-        if CLEANUP_VERIFIED:
-            action_html = ("<p><form method=post action='" + self.px + "/apply' data-confirm='再次确认：永久删除这些文件，不可恢复？'>"
-                           f"<input type=hidden name=plan value='{plan_id}'>"
-                           f"<input type=hidden name=confirm value='{plan_id}'>"
-                           "<button class='btn danger big'>确认执行删除</button></form> ")
-        else:
-            action_html = (f"<div class=card><h3>{ICONS_S['clock']} {CLEANUP_DISABLED_TITLE}</h3>"
-                           f"<ul class=plain>{CLEANUP_DISABLED_REASON}</ul>"
-                           f"<p class=hint>{verified_note}；平台验证通过后这里会提供执行入口。</p></div>")
+        # 执行入口（2026-10-23 产品决策放行）：永久删除、不可恢复——按钮文案
+        # 与确认弹窗如实说明；预演/终检/每步 journal 照旧。
+        action_html = ("<p><form method=post action='" + self.px + "/apply' data-confirm='再次确认：永久删除这些文件，不可恢复？'>"
+                       f"<input type=hidden name=plan value='{plan_id}'>"
+                       f"<input type=hidden name=confirm value='{plan_id}'>"
+                       "<button class='btn danger big'>确认执行删除</button></form> "
+                       f"<span class=hint>{verified_note}；执行时逐文件完整校验。</span></p>")
         self.page(f"<h1>清理计划已生成（尚未删除）</h1>"
                   f"<div class=card><h3>本次计划涉及 <b class=danger-text>{delete_files}</b> 个文件，"
                   f"合计约 {mb:.0f} MB</h3>"
-                  "<p class=hint>按现有执行路径，删除是<strong>永久性的</strong>、不进回收站；正因如此，"
-                  "在系统回收站接入通过真机验证之前，执行入口保持关闭。</p></div>"
+                  "<p class=hint>删除是<strong>永久性的</strong>、不进系统回收站，无法恢复；"
+                  "执行时逐文件校验内容哈希，任何不一致立即中止。</p></div>"
+                  + skipped_html +
                   "<h2>保留与清理清单</h2>"
                   + listing +
                   f"<details><summary>查看预演结果（技术信息）</summary>{preview_html}</details>"
@@ -2144,20 +2124,7 @@ vdPoll('""" + self.px + """/plan-status""" + task_q + """',st=>{
                   f"<p><a class='btn big' href='{self.px}/plan-review'>打开计划确认页</a> "
                   f"<a class='btn ghost' href='{self.px}/'>返回概览</a></p>", active="home")
 
-    def _cleanup_disabled_body(self):
-        """清理入口禁用卡（§四A/§五）：如实说明不可用的原因，不宣称可恢复。"""
-        return (f"<h1>{CLEANUP_DISABLED_TITLE}</h1>"
-                f"<div class=card><ul class=plain>{CLEANUP_DISABLED_REASON}</ul>"
-                "<p class=hint>扫描、审阅与清理清单的生成不受影响；平台验证通过后此入口会重新开放。</p></div>"
-                f"<p><a class='btn ghost' href='{self.px}/plan-review'>返回计划确认页</a> "
-                f"<a class='btn ghost' href='{self.px}/'>返回概览</a></p>")
-
     def post_apply(self, qs):
-        # §四A/§五：结果可恢复性未在 fnOS 真机验证前，执行入口整体关闭。
-        # 拒绝发生在占用任务之前——不产生任务行，也不触碰删除执行器本身。
-        if not CLEANUP_VERIFIED:
-            self.page(self._cleanup_disabled_body(), status=503, active="home")
-            return
         plan_id = (qs.get("plan") or [""])[0]
         confirm = (qs.get("confirm") or [""])[0]
         if plan_id != confirm or not plan_id:

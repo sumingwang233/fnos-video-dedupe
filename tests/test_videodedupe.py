@@ -138,9 +138,7 @@ class SafetyTests(unittest.TestCase):
             selections = [{"root": k.split(":", 1)[0], "rel": k.split(":", 1)[1]}
                           for k in idents if "traverse-only" in k]
             plan = v.plan(cfg, scan["scan_id"], selections)
-            # 默认封口（§四A）：删除机制用例显式开门，只测 anchored 行为本身
-            with patch.object(v, "require_cleanup_available"):
-                result = v.apply(cfg, plan["plan_id"], True, plan["plan_id"])
+            result = v.apply(cfg, plan["plan_id"], True, plan["plan_id"])
             self.assertEqual(result["deleted_files"], 1)
             self.assertFalse(target.exists())
             self.assertTrue(keeper.exists())
@@ -273,6 +271,56 @@ class SafetyTests(unittest.TestCase):
             keys = groups[0]["members"]
             captured = v.live_files(db, scan["scan_id"], keys)
             self.assertEqual(set(captured), set(keys))
+
+    def test_cached_thumb_missing_file_regenerates(self):
+        # 真机验收 26.10.14 反馈3：缓存命中但缩略图文件已丢失（状态目录被清理）
+        # → 重扫时自愈重生成，记录里的名字不再被无条件信任。
+        self.copies()
+        v.inventory(self.cfg)
+        tdir = Path(self.cfg["state_dir"]) / "thumbs"
+        had = bool(list(tdir.glob("*.jpg"))) if tdir.is_dir() else False  # WSL 无 ffmpeg 时不产缩略图
+        if tdir.is_dir():
+            for thumb in tdir.glob("*.jpg"):
+                thumb.unlink()
+        scan = v.inventory(self.cfg)
+        with v.state(self.cfg, exclusive=False) as db:
+            keys = [k for g in v.load_groups(db, scan["scan_id"]) for k in g["members"]]
+            recs = v.load_files(db, self.cfg, scan["scan_id"], keys)
+        named = [r["thumb"] for r in recs.values() if r.get("thumb")]
+        for name in named:
+            self.assertTrue((tdir / name).is_file(), name)
+        if had:
+            self.assertTrue(named)
+
+    def test_plan_degrades_when_user_edited_library(self):
+        # 真机验收 26.10.14：扫描后用户自行删/改媒体库是常态——计划复核按
+        # 单文件降级，不再整轮 [Errno 2]。选中文件消失/变化→退出计划并说明；
+        # 保留文件出问题→整组退出；全部不可用→明确中文错误。
+        a, b = self.copies()
+        extra = self.media / "多份.mp4"
+        extra.write_bytes(b"video-a" * 20)  # 与 a 同内容的第二份（cleanup 根）
+        scan = v.inventory(self.cfg)
+        movies = self.selections_for(scan, "movies")
+
+        # 场景1：选中的待清理文件被删除 → 其余照常生成计划，skipped 如实列出
+        a.unlink()
+        plan = v.plan(self.cfg, scan["scan_id"], movies)
+        self.assertEqual(plan["delete_files"], 1)  # 只剩 extra；b 为受保护保留
+        skipped = plan["skipped"]["files"]
+        self.assertEqual(len(skipped), 1)
+        self.assertIn(a.name, skipped[0]["file"])
+        self.assertIn("已不存在", skipped[0]["reason"])
+
+        # 场景2：仅剩的可选文件也被改写（同尺寸换内容）→ 无从清理 → 明确的
+        # 中文错误（含原因），不是裸 [Errno 2]
+        extra.write_bytes(b"video-z" * 20)
+        with self.assertRaisesRegex(v.Unsafe, "均已不存在或已变化"):
+            v.plan(self.cfg, scan["scan_id"], movies)
+
+        # 场景3：保留文件（reference 副本）被删除 → 整组退出 → 同样明确报错
+        b.unlink()
+        with self.assertRaisesRegex(v.Unsafe, "均已不存在或已变化"):
+            v.plan(self.cfg, scan["scan_id"], movies)
 
     def test_excluded_and_sidecars_not_in_inventory(self):
         self.copies()
@@ -482,14 +530,12 @@ class SafetyTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "posix", "permanent deletion is Linux-only")
     def test_execute_and_idempotent_retry(self):
         a, b, _, plan = self.make_plan()
-        # 默认封口（§四A）：真实清理在引擎层被 require_cleanup_available 拒绝；
-        # 删除机制用例（原子暂存/journal/幂等）在此显式开门，不删用例不加 skip。
-        with patch.object(v, "require_cleanup_available"):
-            result = v.apply(self.cfg, plan["plan_id"], True, plan["plan_id"])
-            self.assertEqual(result["deleted_files"], 1)
-            self.assertFalse(a.exists())
-            self.assertTrue(b.exists())
-            self.assertEqual(v.apply(self.cfg, plan["plan_id"], True, plan["plan_id"])["deleted_files"], 0)
+        # 2026-10-23 产品决策放行后真实执行走既有执行器（原子暂存/journal/幂等）
+        result = v.apply(self.cfg, plan["plan_id"], True, plan["plan_id"])
+        self.assertEqual(result["deleted_files"], 1)
+        self.assertFalse(a.exists())
+        self.assertTrue(b.exists())
+        self.assertEqual(v.apply(self.cfg, plan["plan_id"], True, plan["plan_id"])["deleted_files"], 0)
 
     def test_execute_requires_confirmation(self):
         a, _, _, plan = self.make_plan()
@@ -497,28 +543,34 @@ class SafetyTests(unittest.TestCase):
             v.apply(self.cfg, plan["plan_id"], True, "wrong")
         self.assertTrue(a.exists())
 
-    def test_execute_gate_blocks_at_engine_level(self):
-        # §四A 引擎层封口：execute=True 无条件拒绝（双平台一致，先于 Linux/
-        # confirm 校验与任务占用）；真实执行体不被触碰。预演不受影响（由
-        # test_exact_and_unicode_and_dry_run / test_dry_run_uses_cache 覆盖）。
-        with patch.object(v, "_apply") as executor:
-            with self.assertRaises(v.Unsafe) as ctx:
-                v.apply(self.cfg, "a" * 64, True, "a" * 64)
-            executor.assert_not_called()
-        self.assertIn("回收站", str(ctx.exception))
+    @unittest.skipUnless(os.name == "posix", "permanent deletion is Linux-only")
+    def test_execute_tolerates_roots_added_after_scan(self):
+        # 真机 2026-10-23：扫描后在应用中心新增授权文件夹 → 执行误报「挂载目录
+        # 发生变化」中止（apply 沿用全量根比对，与 scan_guard 3.0.1 放宽语义
+        # 不一致）。修复后逐根比对：扫描时已知根一致即可，新增根不影响。
+        a, b = self.copies()
+        scan = v.inventory(self.cfg)
+        grown = json.loads(json.dumps(self.cfg))
+        extra = self.base / "extra"
+        extra.mkdir()
+        grown["roots"].append({"id": "extra", "path": str(extra), "role": "cleanup", "exclude": []})
+        v.atomic_json(self.base / "grown.json", grown)
+        grown = v.read_config(self.base / "grown.json")
+        plan = v.plan(grown, scan["scan_id"], self.selections_for(scan, "movies"))
+        result = v.apply(grown, plan["plan_id"], True, plan["plan_id"])
+        self.assertEqual(result["deleted_files"], 1)
+        self.assertFalse(a.exists())
+        self.assertTrue(b.exists())
 
-    def test_execute_gate_creates_no_apply_task_row(self):
-        # 拒绝发生在占用任务之前——tasks 表不出现 apply 任务行
+    def test_execute_gate_now_passes_and_linux_only_holds(self):
+        # 2026-10-23 产品决策（阶段 0：系统回收站不可达）放行永久删除；门禁为
+        # 唯一开关保留。confirm 一致性校验不变且拒绝先于任务占用（Windows 上
+        # 另有「只删 Linux」限制；posix 真实执行行为由 test_execute_and_
+        # idempotent_retry 等机制用例覆盖）。
+        self.assertIsNone(v.require_cleanup_available())
         with self.assertRaises(v.Unsafe):
-            v.apply(self.cfg, "a" * 64, True, "a" * 64)
+            v.apply(self.cfg, "a" * 64, True, "wrong")
         self.assertIsNone(tasks.latest(self.cfg, "apply"))
-
-    def test_apply_body_gated_too(self):
-        # 绕过 apply 直接调真实执行体同样被拒：门禁先于计划文件读取
-        #（'a'*64 无计划文件，若无门禁此处是 FileNotFoundError 而非 Unsafe）。
-        with self.assertRaises(v.Unsafe) as ctx:
-            v._apply(self.cfg, "a" * 64, True)
-        self.assertIn("回收站", str(ctx.exception))
 
     @unittest.skipUnless(os.name == "posix", "atomic claim is Linux-only")
     def test_atomic_claim_preserves_replacement(self):
@@ -534,8 +586,7 @@ class SafetyTests(unittest.TestCase):
                 real_rename(a, saved)
                 a.write_bytes(b"replacement".ljust(len(old), b"!"))
             return real_rename(src, dst, **kwargs)
-        with patch.object(v, "require_cleanup_available"), \
-             patch.object(os, "rename", side_effect=racing_rename), self.assertRaises(v.Unsafe):
+        with patch.object(os, "rename", side_effect=racing_rename), self.assertRaises(v.Unsafe):
             v.apply(self.cfg, plan["plan_id"], True, plan["plan_id"])
         self.assertEqual(saved.read_bytes(), old)
         self.assertTrue(a.read_bytes().startswith(b"replacement"))
@@ -549,13 +600,11 @@ class SafetyTests(unittest.TestCase):
             if str(path).endswith(".journal.json") and data["events"]:
                 raise KeyboardInterrupt()
             return real_write(path, data)
-        with patch.object(v, "require_cleanup_available"), \
-             patch.object(v, "atomic_json", side_effect=crash), self.assertRaises(KeyboardInterrupt):
+        with patch.object(v, "atomic_json", side_effect=crash), self.assertRaises(KeyboardInterrupt):
             v.apply(self.cfg, plan["plan_id"], True, plan["plan_id"])
         self.assertFalse(a.exists())
         self.assertTrue(b.exists())
-        with patch.object(v, "require_cleanup_available"):
-            self.assertEqual(v.apply(self.cfg, plan["plan_id"], True, plan["plan_id"])["deleted_files"], 0)
+        self.assertEqual(v.apply(self.cfg, plan["plan_id"], True, plan["plan_id"])["deleted_files"], 0)
 
     @unittest.skipUnless(os.name == "posix", "permanent deletion is Linux-only")
     def test_mid_batch_error_preserves_remaining_and_stops(self):
@@ -572,8 +621,7 @@ class SafetyTests(unittest.TestCase):
             if src == failed_name:
                 raise PermissionError("simulated denial")
             return real_rename(src, dst, **kwargs)
-        with patch.object(v, "require_cleanup_available"), \
-             patch.object(os, "rename", side_effect=fail_second), self.assertRaises(v.Unsafe):
+        with patch.object(os, "rename", side_effect=fail_second), self.assertRaises(v.Unsafe):
             v.apply(self.cfg, plan["plan_id"], True, plan["plan_id"])
         self.assertTrue(b.exists())
         self.assertEqual(sum(p.exists() for p in (a, second)), 1)

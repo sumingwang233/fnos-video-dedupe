@@ -2,10 +2,10 @@
 
 本仓库原创代码（videodedupe.py、webui.py、build_fpk.py、fpk/ 生命周期脚本与配置、tests/）使用 MIT 许可证，见 `LICENSE`。
 
-## 运行期依赖（安装时经 venv pip 拉取，非本仓库分发物）
+## 随包分发的二进制组件
 
-- **numpy**：BSD-3-Clause。用于 32×32 灰度帧的 DCT-II 变换（pHash）。
-- **static-ffmpeg**（pip 包）：分发 GPL v3 静态编译的 ffmpeg/ffprobe 二进制（源自 BtbN/FFmpeg-Builds 一类上游）。本项目仅以子进程方式调用，不链接、不修改、不随包分发其代码；GPL 源码获取：https://ffmpeg.org/download.html 及该 pip 包项目主页。按 GPL 要求，替换系统中的该组件不影响本仓库 MIT 代码。
+- **FFmpeg / ffprobe**：GPL v3.0（GNU General Public License version 3）。构建时从 [johnvansickle.com/ffmpeg](https://johnvansickle.com/ffmpeg/) 下载 `ffmpeg-release-amd64-static.tar.xz` 静态构建，原样放入 `app/bin/ffmpeg` 与 `app/bin/ffprobe`，未修改源码。本项目仅以独立子进程方式调用，不链接其代码。GPL 全文见 `app/LICENSES/GPL-3.0.txt`；对应源码可从 <https://johnvansickle.com/ffmpeg/> 与 <https://ffmpeg.org/download.html> 获取。分发者自本版本发布之日起三年内，可按 <https://github.com/sumingwang233/fnos-video-dedupe/issues> 提出书面请求，获取该静态构建对应的完整源码或源码获取方式。
+- **numpy 2.5.3**：BSD-3-Clause。构建时解包官方 manylinux wheel 到 `app/site-packages/`，用于 32×32 灰度帧的 DCT-II 变换（pHash）。许可证文本随 wheel 位于 `app/site-packages/numpy-*.dist-info/LICENSE.txt`。
 
 ## 随包分发的资源
 

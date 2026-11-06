@@ -389,14 +389,14 @@ class WebuiAuthTests(unittest.TestCase):
             self.assertIn(f"name=task value='{task['id']}'", body)
         finally:
             tasks.finish(cfg, tasks.FAILED, error="test")
-        # 计划就绪的确认页（无任务行 → 旧 progress 兼容路径）：执行入口在平台
-        # 验证通过前禁用（§四A/§五）——只有禁用卡，没有提交表单。
+        # 计划就绪的确认页（无任务行 → 旧 progress 兼容路径）：执行入口开放
+        # （2026-10-23 产品决策）——有执行表单与不可恢复警示。
         self._write_progress({"phase": "plan_ready", "plan_id": "t0", "delete_files": 1, "logical_bytes": 8})
         status, body = self.request("/plan-review", headers=ADMIN_HDR)
         self.assertEqual(status, 200)
         bodies.append(body)
-        self.assertIn("待平台验证，暂不可用", body)
-        self.assertNotIn("method=post action='/apply'", body)
+        self.assertIn("method=post action='/apply'", body)
+        self.assertIn("不可恢复", body)
         for body in bodies:
             self.assertNotRegex(body, r"<form[^>]*\bonsubmit")
 
@@ -618,22 +618,22 @@ class WebuiAuthTests(unittest.TestCase):
             self.assertIsNone(tasks.latest(cfg, ttype))
         self.assertFalse((state / "progress.json").exists())
 
-    def test_cleanup_execution_disabled_until_platform_verified(self):
-        # §四A/§五：回收站接入未经 fnOS 真机验证前，清理执行入口整体关闭：
-        # 确认页显示「待平台验证，暂不可用」与具体原因（不宣称可恢复）、没有
-        # 执行表单；直接 POST /apply 一律拒绝且不占用任务。
+    def test_cleanup_execution_entry_and_confirm_contract(self):
+        # 2026-10-23 产品决策（阶段 0：系统回收站不可达）：清理执行开放——确认页
+        # 有执行表单与「不可恢复」警示；POST /apply 的 confirm 契约照旧（不匹配
+        # 400 且不占用任务）。
         self._write_progress({"phase": "plan_ready", "plan_id": "t0", "delete_files": 1, "logical_bytes": 8})
         status, body = self.request("/plan-review", headers=ADMIN_HDR)
         self.assertEqual(status, 200)
-        self.assertIn("待平台验证，暂不可用", body)
-        self.assertIn("不进入系统回收站", body)
-        self.assertNotIn("method=post action='/apply'", body)
+        self.assertIn("永久性的", body)
+        self.assertIn("method=post action='/apply'", body)
+        self.assertIn("不可恢复", body)
         token = self._csrf()
         cfg = v.read_config(webui.Handler.config)
         status, body = self.request("/apply", method="POST", headers=ADMIN_HDR,
-                                    data="csrf=" + token + "&plan=t0&confirm=t0")
-        self.assertEqual(status, 503)
-        self.assertIn("待平台验证，暂不可用", body)
+                                    data="csrf=" + token + "&plan=t0&confirm=mismatch")
+        self.assertEqual(status, 400)
+        self.assertIn("确认信息不匹配", body)
         self.assertIsNone(tasks.active(cfg))  # 拒绝发生在占用任务之前，不留任务行
 
     def test_scan_progress_three_phases_no_fake_eta(self):
@@ -1388,14 +1388,17 @@ class CompareAndConfirmTests(unittest.TestCase):
 
     def test_compare_page_fields_frames_and_no_picking(self):
         gid = self.gid_of_kind("visual")
-        # 组内有待清理选择时差异卡才出现确认入口；未确认前亮「差异未确认」
+        # 产品决策 2026-10-14：差异卡纯提示——不再有「确认待清理选择」按钮，
+        # 也不显示「未确认」状态；提示「差异不阻止提交」。
         token = self.csrf()
         status, out = self.post_draft(token, 0, {gid: {"clean": ["m:vb.mp4"], "confirmed": [], "skip": False}})
         self.assertEqual(status, 200)
         status, body = self.request(f"/compare?scan={self.scan}&gid={gid}", headers=ADMIN_HDR)
         self.assertEqual(status, 200)
-        self.assertIn("差异未确认", body)
-        self.assertIn("确认待清理选择", body)
+        self.assertIn("本组存在音轨、字幕、时长差异", body)
+        self.assertIn("差异不阻止提交清理清单", body)
+        self.assertNotIn("确认待清理选择", body)
+        self.assertNotIn("差异未确认", body)
         # 并排九字段全部呈现；差异行高亮、相同行（编码）不高亮
         for label in ("分辨率", "时长", "编码", "帧率", "大小", "音轨语言", "声道", "内嵌字幕", "外挂字幕"):
             self.assertIn(label, body)
@@ -1542,96 +1545,73 @@ class CompareAndConfirmTests(unittest.TestCase):
         self.assertIn("画面指纹距离", body)          # 中性：算法距离，非相似百分比
         self.assertNotIn("相似度差异", body)
 
-    def test_review_diffnote_states_and_confirm_snapshot(self):
-        # §2（Review 26.10.12）「选择一变化，原差异确认即失效；确认改快照」的
-        # 渲染层契约。本仓库测试无 JS 运行时——setTile/confirmDiff 的浏览器行为
-        # 无法执行，这里以 HTTP/HTML 渲染断言 + 源码断言覆盖，执行态留待真机冒烟。
+    def test_review_diffnote_informational(self):
+        # 产品决策 2026-10-14（真机验收反馈2）：组内差异不再强制确认——审阅页
+        # 差异提示条只提示不阻断（无确认按钮、无双态渲染、无 confirmed 注入）。
+        # 本仓库测试无 JS 运行时，浏览器执行态留待真机冒烟。
         token = self.csrf()
         vgid = self.gid_of_kind("visual")
 
         def review():
             return self.request(f"/review?scan={self.scan}&kind=visual", headers=ADMIN_HDR)
 
-        # 1) 已确认态（clean ⊆ confirmed）：卡片标 data-confirmed='1'；差异提示条
-        #    双渲染——「已确认」可见 + 隐藏的「需重新确认」（setTile 就地切回用）。
-        status, out = self.post_draft(token, 0, {vgid: {"clean": ["m:vb.mp4"], "confirmed": ["m:vb.mp4"], "skip": False}})
-        rev = json.loads(out)["rev"]
-        status, body = review()
-        self.assertEqual(status, 200)
-        self.assertIn(f"data-gid='{vgid}' data-skip='0' data-confirmed='1'", body)
-        self.assertIn("<div class=diffnote data-state=ok>", body)
-        self.assertIn("你已确认过当前待清理选择", body)
-        self.assertIn("<div class=diffnote data-state=pending style='display:none'>", body)
-        self.assertIn("confirmDiff(this)", body)                       # 重新确认入口随隐藏条带回
-        self.assertEqual(body.count("data-state=ok"), 1)
-        self.assertEqual(body.count("data-state=pending"), 1)
-        # 确认快照按草稿原样恢复（§3：随 JSON 配置标签注入，review.js 载入时
-        # 赋值 confirmedByGroup）
-        self.assertIn('"confirmed": {"' + vgid + '": ["m:vb.mp4"]}', body)
-
-        # 2) 超集快照：clean ⊆ confirmed 判定不受影响，快照原样带回全部确认过的 key
-        status, out = self.post_draft(token, rev, {vgid: {"clean": ["m:vb.mp4"],
-                                                          "confirmed": ["m:va.mp4", "m:vb.mp4"], "skip": False}})
-        rev = json.loads(out)["rev"]
-        status, body = review()
-        self.assertIn(f"data-confirmed='1'", body)
-        self.assertIn('"confirmed": {"' + vgid + '": ["m:va.mp4", "m:vb.mp4"]}', body)
-
-        # 3) 需重新确认态：确认快照已清（等价于 setTile 清空后保存）→ 单条可见
-        #    待确认提示 + 确认按钮；无「已确认」条、无双渲染隐藏条。
-        status, out = self.post_draft(token, rev, {vgid: {"clean": ["m:vb.mp4"], "confirmed": [], "skip": False}})
+        status, out = self.post_draft(token, 0, {vgid: {"clean": ["m:vb.mp4"], "confirmed": [], "skip": False}})
         self.assertEqual(status, 200)
         status, body = review()
         self.assertEqual(status, 200)
-        self.assertIn(f"data-gid='{vgid}' data-skip='0' data-confirmed='0'", body)
-        self.assertIn("<div class=diffnote data-state=pending>", body)
+        self.assertIn(f"data-gid='{vgid}' data-kind='visual'", body)
+        self.assertIn("本组存在 音轨、字幕、时长 差异", body)
+        self.assertIn("清理前建议", body)
+        self.assertNotIn("确认待清理选择", body)
         self.assertNotIn("data-state=ok", body)
-        self.assertEqual(body.count("data-state=pending"), 1)           # 只有可见待确认条，无双渲染隐藏条
-        self.assertNotIn("diffnote data-state=pending style='display:none'", body)
-        self.assertNotIn("你已确认过当前待清理选择", body)
-        self.assertIn("确认待清理选择", body)
-
-        # 4) vdCollect 快照语义（§3：逻辑随草稿脚本抽到 static/review.js，源码断言
-        #    跟着走）：confirmed 只读快照，禁止用当前 clean 临时生成。
+        self.assertNotIn("data-state=pending", body)
+        self.assertNotIn("data-confirmed", body)
+        self.assertNotIn("confirmDiff", body)
+        # 草稿配置标签不再携带确认快照
+        self.assertNotIn('"confirmed"', body)
+        # 源码断言：确认机制整体移除；组内批量与全局批量标记存在
         status, rjs = self.request("/static/review.js", headers=ADMIN_HDR)
         self.assertEqual(status, 200)
-        self.assertIn("confirmedByGroup[card.dataset.gid]||[]", rjs)
-        self.assertNotIn("confirmed=clean.slice()", rjs)
-
-        # 5) app.js 源码断言：setTile 无变化早退 + 确认清除（快照/标记/提示条三件
-        #    套）+ confirmDiff 写快照。
+        self.assertNotIn("confirmedByGroup", rjs)
         status, js = self.request("/static/app.js", headers=ADMIN_HDR)
         self.assertEqual(status, 200)
-        self.assertIn("if(cb.checked===on)return;", js)                 # 无实际变化早退：不触发保存、不作废确认
-        self.assertIn("card.dataset.confirmed='0'", js)                 # 实际变化：确认标记回退
-        self.assertIn("delete confirmedByGroup[card.dataset.gid]", js)  # 实际变化：确认快照清空
-        self.assertIn(".diffnote[data-state=ok]", js)                   # 提示条从「已确认」切回「需重新确认」
-        self.assertIn(".diffnote[data-state=pending]", js)
-        self.assertIn("confirmedByGroup[card.dataset.gid]=clean.slice()", js)  # 确认=此刻已选 key 快照
+        self.assertIn("if(cb.checked===on)return;", js)                 # 无实际变化早退保留
+        self.assertNotIn("confirmedByGroup", js)
+        self.assertNotIn("confirmDiff", js)
+        self.assertIn("function batchMarkVisual", js)
+        self.assertIn("function batchMarkAllVisual", js)
+        self.assertIn('.card[data-gid][data-kind=\"visual\"]', js)
 
-    # --- 提交前校验（直接匹配 / 差异确认 / 跳过原因）--------------------------
+    # --- 提交前校验（直接匹配 / 跳过原因；差异确认门槛已按产品决策移除）------
 
     def test_plan_precheck_rejects_and_accepts(self):
         token = self.csrf()
         vgid = self.gid_of_kind("visual")
-        # 1) 差异未确认 → 拒绝并指明组
+        # 1) 产品决策 2026-10-14：差异未确认不再拒绝——组内有音轨/字幕/时长差异
+        #    且从未确认，计划照样放行。
         status, out = self.post_draft(token, 0, {vgid: {"clean": ["m:vb.mp4"], "confirmed": [], "skip": False}})
         self.assertEqual(status, 200)
         rev = json.loads(out)["rev"]
-        status, body = self.request("/plan", method="POST", headers=ADMIN_HDR,
-                                    data="csrf=" + token + "&scan=" + self.scan + "&draft_rev=%d" % rev)
-        self.assertEqual(status, 400)
-        self.assertIn("未通过提交前校验", body)
-        self.assertIn("并排比较页核对并确认", body)
-        # 2) 全组清理 → 没有仍被保留的直接匹配对象
-        status, out = self.post_draft(token, rev, {vgid: {"clean": ["m:va.mp4", "m:vb.mp4"], "confirmed": ["m:va.mp4", "m:vb.mp4"], "skip": False}})
+        with mock.patch.object(webui, "plan_worker") as worker:
+            status, loc, body = fetch_noredirect(self.base_url, "/plan", method="POST", headers=ADMIN_HDR,
+                                                 data="csrf=" + token + "&scan=" + self.scan + "&draft_rev=%d" % rev)
+            self.assertEqual(status, 303)                          # 差异不阻止（PRG）
+            self.assertRegex(loc, r"/plan-status\?task=[0-9a-f]{32}")
+            self.assertEqual(worker.call_count, 1)
+            self.assertEqual(worker.call_args[0][2], ["m:vb.mp4"])
+        tasks.finish(v.read_config(webui.Handler.config), tasks.FAILED, error="test",
+                     task_id=loc.rsplit("=", 1)[1])
+        token = self.csrf()
+        # 2) 全组清理 → 没有仍被保留的直接匹配对象（安全相关校验保留）
+        status, out = self.post_draft(token, rev, {vgid: {"clean": ["m:va.mp4", "m:vb.mp4"], "confirmed": [], "skip": False}})
+        self.assertEqual(status, 200)
         rev = json.loads(out)["rev"]
         status, body = self.request("/plan", method="POST", headers=ADMIN_HDR,
                                     data="csrf=" + token + "&scan=" + self.scan + "&draft_rev=%d" % rev)
         self.assertEqual(status, 400)
         self.assertIn("没有仍被保留的直接匹配对象", body)
         # 3) 跳过未说明原因 → 拒绝；说明后放行
-        status, out = self.post_draft(token, rev, {vgid: {"clean": ["m:vb.mp4"], "confirmed": ["m:vb.mp4"], "skip": False},
+        status, out = self.post_draft(token, rev, {vgid: {"clean": ["m:vb.mp4"], "confirmed": [], "skip": False},
                                                    self.gid_of_kind("exact"): {"clean": [], "confirmed": [], "skip": True}})
         rev = json.loads(out)["rev"]
         status, body = self.request("/plan", method="POST", headers=ADMIN_HDR,
@@ -1644,12 +1624,38 @@ class CompareAndConfirmTests(unittest.TestCase):
         with mock.patch.object(webui, "plan_worker") as worker:
             status, loc, body = fetch_noredirect(self.base_url, "/plan", method="POST", headers=ADMIN_HDR,
                                                  data="csrf=" + token + "&scan=" + self.scan + "&draft_rev=%d" % rev)
-            self.assertEqual(status, 303)                          # 确认+原因齐备 → 放行（PRG）
+            self.assertEqual(status, 303)                          # 原因齐备 → 放行（PRG）
             self.assertRegex(loc, r"/plan-status\?task=[0-9a-f]{32}")
             self.assertEqual(worker.call_count, 1)
             self.assertEqual(worker.call_args[0][2], ["m:vb.mp4"])
         tasks.finish(v.read_config(webui.Handler.config), tasks.FAILED, error="test",
                      task_id=loc.rsplit("=", 1)[1])
+
+    def test_plan_survives_user_deleting_selected_file(self):
+        # 真机验收 26.10.14：扫描后用户删掉选中的待清理文件——生成计划不再报
+        # [Errno 2]，任务失败信息是可理解的中文说明。
+        (self.media / "vb.mp4").unlink()
+        token = self.csrf()
+        vgid = self.gid_of_kind("visual")
+        status, out = self.post_draft(token, 0, {vgid: {"clean": ["m:vb.mp4"], "confirmed": [], "skip": False}})
+        self.assertEqual(status, 200)
+        status, loc, body = fetch_noredirect(self.base_url, "/plan", method="POST", headers=ADMIN_HDR,
+                                            data="csrf=" + token + "&scan=" + self.scan
+                                                 + "&draft_rev=" + str(json.loads(out)["rev"]))
+        self.assertEqual(status, 303)
+        task_id = loc.rsplit("=", 1)[1]
+        hdrs = {**ADMIN_HDR, "Accept": "application/json"}
+        data = {}
+        for _ in range(80):
+            status, body = self.request("/plan-status?task=" + task_id, headers=hdrs)
+            data = json.loads(body)
+            if not data["running"] and (data.get("plan_id") or data.get("error")):
+                break
+            time.sleep(0.2)
+        self.assertFalse(data["running"])
+        self.assertIsNone(data.get("plan_id"))
+        self.assertIn("均已不存在或已变化", data.get("error") or "")
+        self.assertNotIn("Errno", data.get("error") or "")
 
     def test_plan_review_lists_keep_delete_folders_and_notes(self):
         # P1/§三.4 确认页清单：走真实计划生成（缓存命中，秒级），确认页直接展示
@@ -1680,9 +1686,90 @@ class CompareAndConfirmTests(unittest.TestCase):
         self.assertIn("画面指纹直接匹配", body)                     # 匹配依据
         self.assertIn("音轨", body)                                # 差异注意点
         self.assertIn("返回审阅修改（全部选择保留）", body)          # 返回修改入口且承诺保留选择
-        self.assertIn("待平台验证，暂不可用", body)                 # 清理入口保持禁用
-        self.assertNotIn("method=post action='/apply'", body)
-        self.assertNotIn("可恢复", body.replace("不可恢复", ""))     # 文案不宣称可恢复
+        self.assertIn("method=post action='/apply'", body)          # 执行入口开放（2026-10-23 产品决策）
+        self.assertIn("不可恢复", body)                             # 警示如实：永久删除不可恢复
+
+
+class CompareExpandAllTests(unittest.TestCase):
+    """真机验收 26.10.14 反馈1/2/3：>12 成员相似组的确认死锁（?full=1 展开
+    全部解锁）、相似组批量标记入口、缩略图加载失败占位降级。
+
+    造库：30 个内容互不相同但指纹全同的文件（时长 400.0~402.9 全落在容差
+    窗口内成一组视觉相似；时长逐个微差 → media_diff_notes 非空触发确认卡）。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        base = Path(self.tmp.name)
+        self.media = base / "media"
+        self.media.mkdir()
+        metas = {}
+        for i in range(30):
+            name = f"vis{i:02d}.mp4"
+            (self.media / name).write_bytes(bytes([i]) * 4096)
+            metas[name] = {"duration": 400.0 + i * 0.1, "width": 640, "height": 360,
+                           "codec": "h264", "fps": "24/1", "bitrate": "1000000", "tracks": []}
+        config = base / "config.json"
+        config.write_text(json.dumps({"state_dir": str(base / "state"),
+                                      "roots": [{"id": "m", "path": str(self.media), "role": "cleanup", "exclude": []}]}),
+                          encoding="utf-8")
+        webui.Handler.config = str(config)
+        self.cfg = v.read_config(config)
+        with mock.patch.object(v, "probe_media", lambda cfg, path: metas[Path(path).name]), \
+             mock.patch.object(v, "visual_fingerprint", lambda cfg, path, duration: [0] * len(v.FRAME_POSITIONS)), \
+             mock.patch.object(v, "thumbnail", return_value="t.jpg"):
+            self.scan = v.inventory(self.cfg)["scan_id"]
+        with v.state(self.cfg, exclusive=False) as db:
+            groups = v.load_groups(db, self.scan)
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(len(groups[0]["members"]), 30)
+        self.gid = groups[0]["gid"]
+        # 草稿：保留第一份、其余 29 个标记待清理（模拟「批量标记：保留第一份」后的状态）
+        with v.state(self.cfg) as db:
+            v.save_draft(db, self.cfg, self.scan,
+                         {self.gid: {"clean": groups[0]["members"][1:], "confirmed": [], "skip": False}}, 0)
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), webui.Handler)
+        self.server.gateway = True
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.base_url = f"http://127.0.0.1:{self.server.server_address[1]}"
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.tmp.cleanup()
+
+    def request(self, path, method="GET", headers=None, data=None):
+        return fetch(self.base_url, path, method=method, headers=headers, data=data)
+
+    def test_expand_all_and_informational_diff(self):
+        # 反馈1：审阅页相似组带「批量标记：保留第一份」+ 底部全局「批量标记相似组」；
+        # 反馈3：缩略图 img 带加载失败占位降级（不再留裂图）。
+        status, body = self.request(f"/review?scan={self.scan}", headers=ADMIN_HDR)
+        self.assertEqual(status, 200)
+        self.assertIn("批量标记：保留第一份", body)
+        self.assertIn("批量标记相似组", body)
+        self.assertIn("batchMarkAllVisual", body)
+        self.assertIn("onerror='vdThumbFail(this)'", body)
+        appjs = Path("static/app.js").read_text(encoding="utf-8")
+        self.assertIn("function batchMarkVisual", appjs)
+        self.assertIn("function batchMarkAllVisual", appjs)
+        self.assertIn("function vdThumbFail", appjs)
+        # 产品决策 2026-10-14：差异纯提示——无确认按钮，任何页都不再要求确认
+        self.assertNotIn("确认待清理选择", body)
+        # 反馈2 补充：默认比较页截断（12/30），差异卡提示隐藏成员并给展开入口
+        status, body = self.request(f"/compare?scan={self.scan}&gid={self.gid}", headers=ADMIN_HDR)
+        self.assertEqual(status, 200)
+        self.assertIn("本组存在时长差异", body)
+        self.assertIn("差异不阻止提交清理清单", body)
+        self.assertIn("另有 18 个待清理成员不在本页展示", body)
+        self.assertIn(f"展开全部 30 个成员并排核对", body)
+        self.assertNotIn("我已核对差异", body)
+        # full=1：全部成员并排，无隐藏成员提示，30 个成员都在参数表里
+        status, body = self.request(f"/compare?scan={self.scan}&gid={self.gid}&full=1", headers=ADMIN_HDR)
+        self.assertEqual(status, 200)
+        self.assertNotIn("不在本页展示", body)
+        self.assertNotIn("我已核对差异", body)
+        for i in range(30):
+            self.assertIn(f"vis{i:02d}.mp4", body)
 
 
 class CompareSplitScenarioTests(unittest.TestCase):
@@ -1805,9 +1892,9 @@ class CompareSplitScenarioTests(unittest.TestCase):
         self.assertNotIn("本组存在差异", body)      # 无法比较 ≠ 判定存在差异
         self.assertNotIn("差异未确认", body)
 
-    def test_compare_large_group_hidden_selection_disables_confirm(self):
-        # 大组确认限制：待清理选择含比较页可见成员之外的键（可见上限
-        # COMPARE_MAX_MEMBERS=12）时停用整组确认并解释原因
+    def test_compare_large_group_hidden_selection_informational(self):
+        # 大组差异卡（产品决策 2026-10-14 后纯提示）：截断时提示隐藏待清理成员
+        # 并给「展开全部」核对入口；无确认按钮、无「未确认」状态字样。
         group = self.group_of("m:big13.mp4")
         gid = group["gid"]
         self.assertEqual(len(group["members"]), 13)
@@ -1820,12 +1907,17 @@ class CompareSplitScenarioTests(unittest.TestCase):
         self.assertEqual(status, 200)
         status, body = self.request(f"/compare?scan={self.scan}&gid={gid}", headers=ADMIN_HDR)
         self.assertEqual(status, 200)
-        self.assertIn("差异未确认", body)                  # notes（外挂字幕）非空 → 确认卡在
-        self.assertIn("整组确认已停用", body)              # 停用原因明确
+        self.assertIn("差异不阻止提交清理清单", body)
         self.assertIn("不在本页展示", body)
         self.assertIn("最多并排 12 个", body)
-        self.assertNotIn("我已核对差异", body)             # 确认按钮不渲染
-        # 可见成员之内选择时（去掉不可见的第 13 个）：确认按钮照常出现
+        self.assertIn(f"展开全部 13 个成员并排核对", body)  # 核对入口明确
+        self.assertNotIn("我已核对差异", body)             # 确认按钮不再渲染
+        self.assertNotIn("差异未确认", body)
+        # 展开全部后（full=1）：隐藏集合为空 → 无隐藏提示
+        status, body = self.request(f"/compare?scan={self.scan}&gid={gid}&full=1", headers=ADMIN_HDR)
+        self.assertIn("差异不阻止提交清理清单", body)
+        self.assertNotIn("不在本页展示", body)
+        # 可见成员之内选择时：同样只有提示
         visible_clean = sorted(group["members"][:webui.Handler.COMPARE_MAX_MEMBERS])
         status, out = self.request("/draft", method="POST", headers=ADMIN_HDR,
                                    data="csrf=%s&scan=%s&rev=1&draft=%s" % (
@@ -1833,8 +1925,7 @@ class CompareSplitScenarioTests(unittest.TestCase):
                                        quote(json.dumps({gid: {"clean": visible_clean, "confirmed": [], "skip": False}}))))
         self.assertEqual(status, 200)
         status, body = self.request(f"/compare?scan={self.scan}&gid={gid}", headers=ADMIN_HDR)
-        self.assertIn("我已核对差异", body)
-        self.assertNotIn("整组确认已停用", body)
+        self.assertNotIn("不在本页展示", body)
 
 
 if __name__ == "__main__":

@@ -548,6 +548,17 @@ def fingerprint_cached(cfg, db, item, want_sha):
         except (Unsafe, OSError, ValueError, subprocess.SubprocessError) as e:
             result["thumb_error"] = str(e)[:240]
         changed = True
+    elif "thumb" in result and not (Path(cfg["state_dir"]) / "thumbs" / result["thumb"]).is_file():
+        # 真机验收 26.10.14 反馈3：缓存命中但缩略图文件已丢失（状态目录被
+        # 清理/历史写失败）——记录里的名字不再无条件信任，按未命中重生成。
+        result.pop("thumb")
+        if duration is not None:
+            try:
+                result["thumb"] = thumbnail(cfg, path, duration * FRAME_POSITIONS[2],
+                                            cache_key[:32] + ".jpg")
+            except (Unsafe, OSError, ValueError, subprocess.SubprocessError) as e:
+                result["thumb_error"] = str(e)[:240]
+        changed = True
     if want_sha and "sha" not in result:
         _, result["sha"] = fingerprint(cfg, item, item["stat"])
         changed = True
@@ -1416,6 +1427,14 @@ def save_draft(db, cfg, scan_id, entries, expect_rev):
     return expect_rev + 1
 
 
+def _plan_file_intact(cfg, item):
+    """计划复核终检用：文件仍在且 stat 与计划记录一致（消失/变化 → False）。"""
+    try:
+        return snapshot(file_path(cfg, item).lstat()) == item["stat"]
+    except OSError:
+        return False
+
+
 def plan(cfg, scan_id, selections):
     """Build a signed cleanup plan from explicit selection items ({root, rel}).
 
@@ -1437,7 +1456,12 @@ def plan(cfg, scan_id, selections):
         unknown = set(selected) - set(captured)
         if unknown:
             raise Unsafe("选择包含扫描之外的文件: " + ", ".join(sorted(unknown)[:5]))
-        output, details, logical, rows = [], {}, 0, []
+        output, details, rows = [], {}, []
+        skipped_files, skipped_groups = [], []  # (key/gid, 原因)：扫描后用户自行
+        # 删改媒体库是常态（真机验收 26.10.14）——复核按单文件降级（与扫描
+        # §四C 同语义），不再让整轮计划因一个 [Errno 2] 失败。安全信号（越界/
+        # 归属变化/受保护文件被选中）仍整轮拒绝。
+        logical = 0
         touched = [g for g in groups if any(k in selected for k in g["members"])]
         plan_total = sum(len(g["members"]) for g in touched)
         plan_done = 0
@@ -1447,16 +1471,27 @@ def plan(cfg, scan_id, selections):
             if not any(k in selected for k in group["members"]):
                 continue
             members = [dict(captured[k], **({"selected": True} if k in selected else {})) for k in group["members"]]
+            verified = []
             for item in members:
                 plan_done += 1
                 write_progress(cfg, {"scan_id": scan_id, "phase": "planning", "done": plan_done, "total": plan_total,
                                      "current": key(item), "started": ""})
                 # 复核走 (path,stat) 缓存：stat 未变即命中扫描时的 SHA，不再全量重读
                 # （内容被替换会改变 stat 而未命中；执行删除前 apply 仍会全量终检）。
-                result = fingerprint_cached(cfg, db, item, want_sha=True)
+                try:
+                    result = fingerprint_cached(cfg, db, item, want_sha=True)
+                except FileNotFoundError:
+                    item["_skip"] = "文件已不存在（可能已被移动或删除）"
+                    continue
+                except Unsafe as e:
+                    if "发生变化" not in str(e):
+                        raise  # 越界/路径归属等安全信号仍整轮拒绝
+                    item["_skip"] = "文件在扫描后已变化"
+                    continue
                 sha = result["sha"]
                 if item.get("sha256") and item["sha256"] != sha:
-                    raise Unsafe("内容哈希与扫描结果不一致")
+                    item["_skip"] = "文件在扫描后已变化（内容哈希与扫描结果不一致）"
+                    continue
                 item["sha256"] = sha
                 # 元数据用扫描缓存（stat 未变即有效）；外挂字幕便宜，重查一次。
                 metadata = dict(item["meta"])
@@ -1474,6 +1509,21 @@ def plan(cfg, scan_id, selections):
                              "Resolution": f"{shown.get('width') or '?'}x{shown.get('height') or '?'}",
                              "BitrateKbs": bitrate_kbs(shown), "Distance": "", "Protected": protected,
                              "Checked": "True" if item.get("selected") else "False"})
+                verified.append(item)
+            # 降级结算：保留文件（未选中的成员）已不存在/已变化 → 无法再证明
+            # 「留下的是同一份」，整组退出计划；选中的文件被跳过只是不再清理
+            # 它，组内其余选择照常。全部选中项都被跳过时该组也无从清理。
+            dropped = [m for m in members if m.get("_skip")]
+            if any(not m.get("selected") for m in dropped):
+                gone = "、".join(key(m) for m in dropped[:3])
+                skipped_groups.append((group["gid"], f"保留文件 {gone}{' 等' if len(dropped) > 3 else ''}已不存在或已变化，整组退出"))
+                continue
+            for m in dropped:
+                skipped_files.append((key(m), m["_skip"]))
+            members = verified
+            if not any(m.get("selected") for m in members):
+                skipped_groups.append((group["gid"], "待清理文件均已不存在或已变化"))
+                continue
             exact = group["kind"] == "exact"
             if exact and len({m["sha256"] for m in members}) != 1:
                 raise Unsafe("完全重复分组的内容校验失败")
@@ -1505,17 +1555,36 @@ def plan(cfg, scan_id, selections):
             output.append({"group": group["gid"], "kind": "exact" if exact else "visual",
                            "delete": [m for m in members if m.get("selected")],
                            "keep": [m for m in members if not m.get("selected")]})
-            logical += sum(m["stat"]["size"] for m in members if m.get("selected"))
-        if not output:
-            raise Unsafe("选择未命中任何扫描分组")
         for group in output:
             if not group["keep"] or not group["delete"]:
                 raise Unsafe("每组必须保留至少一份文件")
-        # Recheck after probing, which can be slow on large collections.
-        for group in output:
-            for item in group["delete"] + group["keep"]:
-                if snapshot(file_path(cfg, item).lstat()) != item["stat"]:
-                    raise Unsafe("审核期间文件发生变化，请重新扫描")
+        # Recheck after probing, which can be slow on large collections. 同一
+        # 降级语义：复核间隙里消失/变化的待清理文件退出计划；保留文件出问题
+        # 的组整组退出——用户改库不应让整轮计划崩掉。
+        for group in output[:]:
+            for item in group["delete"][:]:
+                try:
+                    same = snapshot(file_path(cfg, item).lstat()) == item["stat"]
+                except OSError:
+                    same = False
+                if not same:
+                    skipped_files.append((key(item), "复核期间文件已不存在或发生变化"))
+                    group["delete"].remove(item)
+            broken_keep = next((item for item in group["keep"]
+                                if not _plan_file_intact(cfg, item)), None)
+            if broken_keep is not None:
+                skipped_groups.append((group["group"],
+                                       f"保留文件 {key(broken_keep)} 复核期间已不存在或发生变化，整组退出"))
+                output.remove(group)
+                continue
+            if not group["delete"]:
+                skipped_groups.append((group["group"], "待清理文件在复核期间均已不存在或变化"))
+                output.remove(group)
+        if not output:
+            detail = "；".join(f"{k}: {r}" for k, r in (skipped_files + skipped_groups)[:5])
+            raise Unsafe("所选文件在扫描后均已不存在或已变化，未生成清理计划（请重新扫描后再选择）"
+                         + (f": {detail}" if detail else ""))
+        logical = sum(m["stat"]["size"] for g in output for m in g["delete"])
         payload = {"version": 1, "scan_id": scan_id, "config": config_identity(cfg), "groups": output, "logical_bytes": logical}
         plan_id = digest(payload)
         document = {"id": plan_id, **payload}
@@ -1534,6 +1603,10 @@ def plan(cfg, scan_id, selections):
                   "report": str(report_path), "plan": str(directory / f"{plan_id}.plan.json"),
                   "report_error": report_error or None,
                   "note": "默认只预演；请在报告中核对每份保留文件后再显式执行"}
+        if skipped_files or skipped_groups:
+            # 用户自行删改媒体库后，未纳入计划的部分如实列出（重新扫描后可重评）
+            result["skipped"] = {"files": [{"file": k, "reason": r} for k, r in skipped_files],
+                                 "groups": [{"group": g, "reason": r} for g, r in skipped_groups]}
         task["result"] = result  # 完整结果随任务行持久化（§四B），重启后确认页仍可读
         return result
 
@@ -1543,13 +1616,17 @@ def free_space(cfg):
 
 
 def require_cleanup_available():
-    """真实清理的唯一引擎层门禁（Review 26.10.12 §四A）。
+    """真实清理的唯一引擎层门禁（Review 26.10.12 §四A；2026-10-23 产品决策放行）。
 
-    系统回收站执行器尚未在 fnOS 真机验证，真实删除在引擎层无条件封死——
-    Web 层的 CLEANUP_VERIFIED 只是体验层提示，不是安全边界。将来只有接入
-    「经真机验证的系统回收站执行器」后才允许放行，且放行的必须是新的回收站
-    执行器，不是旧的 unlink 永久删除路径。"""
-    raise Unsafe("系统回收站能力尚未验证，真实清理不可用")
+    阶段 0 真机验证（2026-10-23，见 VALIDATION.md）确认：fnOS 1.2.0800 的
+    web API file.rm 是永久删除、无「移入回收站」端点，系统回收站对第三方
+    应用不可达。用户据此决策：清理以永久删除（unlink 执行器）为正式机制，
+    回收站列入备选开发（docs/BACKLOG.md）。本函数保留为唯一开关——将来
+    接入回收站执行器时在此恢复强制校验，且必须放行新执行器并配合
+    version=2 计划，不允许直接沿用旧路径。八条安全不变量不受本决策影响
+    （默认预演/每组保留一份/计划即合同/原子暂存/journal/越界即拒/只删
+    Linux/审计导出路径全部照旧）。"""
+    return None
 
 
 def apply(cfg, plan_id, execute=False, confirm=None):
@@ -1655,7 +1732,13 @@ def _apply(cfg, plan_id, execute):
             write_progress(cfg, {"phase": "applying", "done": apply_done, "total": apply_total,
                                  "current": key(item), "freed": apply_freed, "started": ""})
             try:
-                if root_identities(cfg) != json.loads(db.execute("SELECT roots FROM scans WHERE id=?", (document["scan_id"],)).fetchone()[0]):
+                # 挂载一致性（真机 2026-10-23 修复）：与 scan_guard 同一语义——
+                # 扫描时的每个授权根现在仍须 dev/ino 一致；扫描后新增的授权根
+                # 不影响本计划的完整性（计划只含扫描已知根下的文件，逐文件
+                # stat/SHA 终检照旧）。原先的全量字典比对会在用户扫描后新增
+                # 授权文件夹时误报「挂载目录发生变化」中止删除。
+                scan_roots = json.loads(db.execute("SELECT roots FROM scans WHERE id=?", (document["scan_id"],)).fetchone()[0])
+                if any(root_identities(cfg).get(rid) != ident for rid, ident in scan_roots.items()):
                     raise Unsafe("挂载目录发生变化")
                 for kept in keepers:
                     if snapshot(file_path(cfg, kept).lstat()) != kept["stat"]:

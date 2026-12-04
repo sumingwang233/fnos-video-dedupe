@@ -294,3 +294,9 @@
 - **构建**：`dist/video-dedupe-3.0.8.fpk`（约 71 MB，sha256 `f1b57c0256df102580b042c9989ce81697e772310ef834c26d7954005b6f01fd`）与 `video-dedupe-3.0.8-source.tar.gz`。
 - **上架**：已通过飞牛先锋开发者应用上架问卷提交（视频查重助手 3.0.8 / fnOS / x86 / 新应用上架）。
 - 已知遗留：README 界面截图仍是 v0.2.27 Windows 版，待补 fnOS 真机截图；GitHub 公开仓库此前停在 v3.0.2，本次随 v3.0.8 发布同步。
+
+## 2026-12-04 · 仓库结构整理与冗余工具配置清理
+
+- 绑定本地 [fnos_Dev](https://github.com/sumingwang233/fnos-video-dedupe) 目录到远端 `origin/main`，并同步 `AGENTS.md` 中 2026-10-23 永久删除产品决策文本。
+- 移除过时的 AI 工具忽略文件（`.code-review-graphignore`、`.zcodeignore`）与未采用的图标提案（`assets/icon/same-frame-concept-01.png`、`assets/icon/README.md`），并清理 `.gitignore` 中的旧 Docker/工具规则、补充 `.DS_Store` 与 `.tmp-*/` 忽略项。
+- 将过程与历史文档收拢至 `docs/`：`Log.md` → `docs/Log.md`、`VALIDATION.md` → `docs/VALIDATION.md`、`docs/Review_26.10.12.md` → `docs/archive/Review_26.10.12.md`，同步更新 `build_fpk.py`、`videodedupe.py`、`README.md`、`README.en.md` 与 `AGENTS.md` 中的路径引用。

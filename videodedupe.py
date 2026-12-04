@@ -1618,7 +1618,7 @@ def free_space(cfg):
 def require_cleanup_available():
     """真实清理的唯一引擎层门禁（Review 26.10.12 §四A；2026-10-23 产品决策放行）。
 
-    阶段 0 真机验证（2026-10-23，见 VALIDATION.md）确认：fnOS 1.2.0800 的
+    阶段 0 真机验证（2026-10-23，见 docs/VALIDATION.md）确认：fnOS 1.2.0800 的
     web API file.rm 是永久删除、无「移入回收站」端点，系统回收站对第三方
     应用不可达。用户据此决策：清理以永久删除（unlink 执行器）为正式机制，
     回收站列入备选开发（docs/BACKLOG.md）。本函数保留为唯一开关——将来

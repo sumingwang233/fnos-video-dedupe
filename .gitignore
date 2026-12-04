@@ -3,9 +3,11 @@ __pycache__/
 .tools/
 dist/
 .state/
-.code-review-graph/
 .venv/
-.zcode/
-compose.generated.yaml
+.DS_Store
+*.DS_Store
+.tmp-vd-test/
+.tmp-*/
 config.local.json
 LOCAL.md
+

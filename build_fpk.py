@@ -115,8 +115,9 @@ def build(tool=None):
     dist.mkdir(exist_ok=True)
     stage = dist / "builds" / (time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:8])
     shutil.copytree(ROOT / "fpk", stage)
-    for name in ("videodedupe.py", "tasks.py", "webui.py", "README.md", "VALIDATION.md", "LICENSE", "THIRD_PARTY.md", "config.example.json"):
-        shutil.copy2(ROOT / name, stage / "app" / name)
+    for rel in ("videodedupe.py", "tasks.py", "webui.py", "README.md", "docs/VALIDATION.md", "LICENSE", "THIRD_PARTY.md", "config.example.json"):
+        src = ROOT / rel
+        shutil.copy2(src, stage / "app" / src.name)
     # §四E 静态资源（CSS/JS）随包分发；manifest 一并复制到 app/ 供运行时
     # 显示版本解析（§四F：唯一版本来源仍是 fpk/manifest，此为打包产物副本）。
     shutil.copytree(ROOT / "static", stage / "app" / "static")
@@ -152,7 +153,7 @@ def build(tool=None):
     (dist / "build-info.json").write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
     bundle = dist / f"video-dedupe-{VERSION}-source.tar.gz"
     with tarfile.open(bundle, "w:gz", format=tarfile.PAX_FORMAT) as archive:
-        sources = [ROOT / name for name in ("videodedupe.py", "tasks.py", "webui.py", "build_fpk.py", ".gitignore", ".gitattributes", ".code-review-graphignore", "config.example.json", "README.md", "VALIDATION.md", "LICENSE", "THIRD_PARTY.md", "AGENTS.md", "Log.md")]
+        sources = [ROOT / name for name in ("videodedupe.py", "tasks.py", "webui.py", "build_fpk.py", ".gitignore", ".gitattributes", "config.example.json", "README.md", "README.en.md", "docs/VALIDATION.md", "LICENSE", "THIRD_PARTY.md", "AGENTS.md", "docs/Log.md")]
         sources += list((ROOT / "tests").glob("*.py"))
         sources += list((ROOT / "static").glob("*.css")) + list((ROOT / "static").glob("*.js"))
         sources += list((ROOT / "assets/icon").glob("*.svg"))

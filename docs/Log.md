@@ -300,3 +300,4 @@
 - 绑定本地 [fnos_Dev](https://github.com/sumingwang233/fnos-video-dedupe) 目录到远端 `origin/main`，并同步 `AGENTS.md` 中 2026-10-23 永久删除产品决策文本。
 - 移除过时的 AI 工具忽略文件（`.code-review-graphignore`、`.zcodeignore`）与未采用的图标提案（`assets/icon/same-frame-concept-01.png`、`assets/icon/README.md`），并清理 `.gitignore` 中的旧 Docker/工具规则、补充 `.DS_Store` 与 `.tmp-*/` 忽略项。
 - 将过程与历史文档收拢至 `docs/`：`Log.md` → `docs/Log.md`、`VALIDATION.md` → `docs/VALIDATION.md`、`docs/Review_26.10.12.md` → `docs/archive/Review_26.10.12.md`，同步更新 `build_fpk.py`、`videodedupe.py`、`README.md`、`README.en.md` 与 `AGENTS.md` 中的路径引用。
+- 升级 `build_fpk.py` 默认打包工具为 `fnpack 1.3.4`，支持 `--key` / `--cert` / `--nosign` 参数，并在签名构建下跳过 `normalize_package()`，避免修改已签名 `app.tgz` 与 `manifest` 破坏 `META-INF` 校验。

@@ -22,6 +22,7 @@ import urllib.request
 import uuid
 
 ROOT = Path(__file__).resolve().parent
+FNPACK_VERSION = "1.3.4"
 FFMPEG_URL = "https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz"
 VERSION = next(line.split("=", 1)[1].strip() for line in
                (ROOT / "fpk" / "manifest").read_text(encoding="utf-8").splitlines()
@@ -100,7 +101,7 @@ def bundled_wheels():
     return next(cache.glob("numpy-*.whl"))
 
 
-def build(tool=None):
+def build(tool=None, key=None, cert=None, nosign=False):
     if tool:
         binary = Path(tool).resolve()
     else:
@@ -109,7 +110,7 @@ def build(tool=None):
         binary = ROOT / ".tools" / ("fnpack.exe" if system == "windows" else "fnpack")
         if not binary.exists():
             binary.parent.mkdir(exist_ok=True)
-            urllib.request.urlretrieve(f"https://static2.fnnas.com/fnpack/fnpack-1.2.3-{system}-{arch}", binary)
+            urllib.request.urlretrieve(f"https://static2.fnnas.com/fnpack/fnpack-{FNPACK_VERSION}-{system}-{arch}", binary)
             binary.chmod(0o755)
     dist = ROOT / "dist"
     dist.mkdir(exist_ok=True)
@@ -136,20 +137,31 @@ def build(tool=None):
         path.chmod(0o755)
     (ffmpeg_dir / "ffmpeg").chmod(0o755)
     (ffmpeg_dir / "ffprobe").chmod(0o755)
-    result = subprocess.run([str(binary), "build", "--directory", str(stage)], cwd=dist, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    cmd = [str(binary), "build", "--directory", str(stage)]
+    if nosign:
+        cmd.append("--nosign")
+    else:
+        if key:
+            cmd.extend(["--key", str(Path(key).resolve())])
+        if cert:
+            cmd.extend(["--cert", str(Path(cert).resolve())])
+    result = subprocess.run(cmd, cwd=dist, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if result.returncode:
         raise RuntimeError(result.stdout + result.stderr)
     candidates = list(dist.glob("*.fpk")) + list(stage.glob("*.fpk"))
     package = next((p for p in candidates if p.name == "video-dedupe.fpk"), None)
     if package is None:
         raise RuntimeError("fnpack 未生成预期的 video-dedupe.fpk: " + result.stdout)
-    normalize_package(package)
+    # 仅对未签名的调试包做 tar 权限修复；已签名包改写 app.tgz/manifest 会破坏 META-INF 签名校验。
+    if nosign:
+        normalize_package(package)
     destination = dist / f"video-dedupe-{VERSION}.fpk"
     if package != destination:
         shutil.copy2(package, destination)
     package_hash = hashlib.sha256(destination.read_bytes()).hexdigest()
     (dist / "SHA256SUMS").write_text(f"{package_hash}  {destination.name}\n", encoding="ascii")
-    metadata = {"package": destination.name, "sha256": package_hash, "fnpack": "1.2.3", "fnpack_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(), "runtime": "python312", "dependencies": "bundled static ffmpeg/ffprobe (GPL, johnvansickle) + numpy unpacked into app/site-packages; no pip/venv/network at install", "ui": "fnOS unified gateway (app.sock, os_min_version 1.1.3100)", "architecture": "x86 (bundled linux-x64 binaries)", "postprocess": "Unix executable modes normalized; app.tgz MD5 recalculated", "verification": "fnpack static validation only; NAS runtime validation pending"}
+    postprocess = "Unix executable modes normalized; app.tgz MD5 recalculated (--nosign)" if nosign else "signed with developer certificate (unmodified after fnpack)"
+    metadata = {"package": destination.name, "sha256": package_hash, "signed": not nosign, "fnpack": FNPACK_VERSION, "fnpack_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(), "runtime": "python312", "dependencies": "bundled static ffmpeg/ffprobe (GPL, johnvansickle) + numpy unpacked into app/site-packages; no pip/venv/network at install", "ui": "fnOS unified gateway (app.sock, os_min_version 1.1.3100)", "architecture": "x86 (bundled linux-x64 binaries)", "postprocess": postprocess, "verification": "fnpack static validation only; NAS runtime validation pending"}
     (dist / "build-info.json").write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
     bundle = dist / f"video-dedupe-{VERSION}-source.tar.gz"
     with tarfile.open(bundle, "w:gz", format=tarfile.PAX_FORMAT) as archive:
@@ -172,9 +184,12 @@ def build(tool=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--fnpack")
+    parser.add_argument("--key")
+    parser.add_argument("--cert")
+    parser.add_argument("--nosign", action="store_true")
     args = parser.parse_args()
     try:
-        print(json.dumps(build(args.fnpack), ensure_ascii=False, indent=2))
+        print(json.dumps(build(args.fnpack, key=args.key, cert=args.cert, nosign=args.nosign), ensure_ascii=False, indent=2))
     except (OSError, ValueError, KeyError, RuntimeError, subprocess.CalledProcessError) as e:
         print(str(e), file=sys.stderr)
         sys.exit(1)

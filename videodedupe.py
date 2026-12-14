@@ -27,6 +27,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import threading
 import time
 import uuid
 
@@ -61,6 +62,18 @@ HASH_CACHE_VERSION = "2"
 # 多帧预览缓存版本（Review 26.10.12 §四C）：预览尺寸/JSON 结构变化时递增。
 PREVIEW_VERSION = "1"
 EXPORT_FIELDS = ["GroupId", "Kind", "Path", "SizeBytes", "Duration", "Resolution", "BitrateKbs", "Distance", "Protected", "Checked"]
+SCAN_MODES = ("exact", "standard", "deep")
+MIN_SIZE_OPTIONS = (0, 10, 50, 100, 500, 1024)
+HWACCEL_MODES = ("auto", "vaapi", "cuda", "qsv", "cpu")
+PERF_PROFILES = ("eco", "balanced", "fast")
+DEFAULT_PREFERENCES = {
+    "scan_mode": "standard",
+    "min_size_mb": 0,
+    "hwaccel": "auto",
+    "perf_profile": "eco",
+}
+SAMPLE_HASH_THRESHOLD = 16 * 1024 * 1024
+SAMPLE_CHUNK_BYTES = 1 * 1024 * 1024
 
 # fpk bundles numpy as unpacked wheels in app/site-packages/ — no pip, no venv.
 _BUNDLED_SITE = Path(__file__).resolve().parent / "site-packages"
@@ -85,6 +98,30 @@ class DraftConflict(Unsafe):
 
 class Cancelled(Exception):
     pass
+
+
+def has_surrogates(text):
+    return isinstance(text, str) and any(0xD800 <= ord(c) <= 0xDFFF for c in text)
+
+
+def safe_text(text):
+    if text is None:
+        return ""
+    if not isinstance(text, str):
+        text = str(text)
+    if not has_surrogates(text):
+        return text
+    return text.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+
+
+def _sanitize_json(obj):
+    if isinstance(obj, str):
+        return safe_text(obj)
+    if isinstance(obj, dict):
+        return {safe_text(k) if isinstance(k, str) else k: _sanitize_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json(v) for v in obj]
+    return obj
 
 
 def canonical(data):
@@ -167,6 +204,8 @@ def excluded(cfg, root, path):
 def relative_path(value):
     if not isinstance(value, str) or not value or "\x00" in value:
         raise Unsafe("相对路径无效")
+    if has_surrogates(value):
+        raise Unsafe("路径包含非 UTF-8 编码字符")
     rel = PurePosixPath(value)
     if rel.is_absolute() or any(x in {"..", "."} for x in value.split("/")) or "\\" in value:
         raise Unsafe(f"拒绝越界或含糊路径: {value!r}")
@@ -227,7 +266,12 @@ def anchored(cfg, item):
         finally:
             os.close(fd)
         return
-    flags = os.O_PATH | os.O_NOFOLLOW
+    if hasattr(os, "O_PATH"):
+        flags = os.O_PATH | os.O_NOFOLLOW
+    elif hasattr(os, "O_SEARCH"):
+        flags = os.O_SEARCH | os.O_DIRECTORY | os.O_NOFOLLOW
+    else:
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     root_path = Path(next(r for r in cfg["roots"] if r["id"] == item["root"])["path"])
     parent = os.open(root_path, flags)
     fd = None
@@ -242,6 +286,44 @@ def anchored(cfg, item):
         if fd is not None:
             os.close(fd)
         os.close(parent)
+
+
+def _read_exact(fd, n):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = os.read(fd, n - len(buf))
+        if not chunk:
+            break
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def sample_fingerprint_fd(fd, size):
+    """4 区域快速采样哈希（仅用于大体积视觉相似组计划复核与大文件碰撞预筛）。"""
+    h = hashlib.sha256()
+    h.update(f"sampled-v1:{size}:".encode("ascii"))
+    if size <= 4 * SAMPLE_CHUNK_BYTES:
+        os.lseek(fd, 0, os.SEEK_SET)
+        while chunk := os.read(fd, 4 * 1024 * 1024):
+            h.update(chunk)
+    else:
+        for off in (0, size // 3, (size * 2) // 3, size - SAMPLE_CHUNK_BYTES):
+            os.lseek(fd, off, os.SEEK_SET)
+            h.update(_read_exact(fd, SAMPLE_CHUNK_BYTES))
+    return h.hexdigest()
+
+
+def sample_fingerprint(cfg, item, expected=None):
+    with anchored(cfg, item) as (fd, _, __):
+        before = snapshot(os.fstat(fd))
+        if expected is not None and before != expected:
+            raise Unsafe(f"文件在扫描后发生变化: {key(item)}")
+        digest_hex = sample_fingerprint_fd(fd, before["size"])
+        if snapshot(os.fstat(fd)) != before:
+            raise Unsafe(f"文件在读取过程中发生变化: {key(item)}")
+    if snapshot(file_path(cfg, item).lstat()) != before:
+        raise Unsafe("文件在读取后被替换")
+    return before, digest_hex
 
 
 def fingerprint(cfg, item, expected=None):
@@ -273,6 +355,116 @@ def atomic_json(path, data):
             tmp.unlink()
 
 
+def preferences_path(cfg):
+    return Path(cfg["state_dir"]) / "preferences.json"
+
+
+def _normalize_preferences(raw):
+    out = dict(DEFAULT_PREFERENCES)
+    if not isinstance(raw, dict):
+        return out
+    if raw.get("scan_mode") in SCAN_MODES:
+        out["scan_mode"] = raw["scan_mode"]
+    raw_min = raw.get("min_size_mb")
+    if not isinstance(raw_min, bool):
+        try:
+            min_mb = int(raw_min)
+            if min_mb in MIN_SIZE_OPTIONS:
+                out["min_size_mb"] = min_mb
+        except (TypeError, ValueError):
+            pass
+    if raw.get("hwaccel") in HWACCEL_MODES:
+        out["hwaccel"] = raw["hwaccel"]
+    if raw.get("perf_profile") in PERF_PROFILES:
+        out["perf_profile"] = raw["perf_profile"]
+    return out
+
+
+def read_preferences(cfg):
+    if not cfg or not cfg.get("state_dir"):
+        return dict(DEFAULT_PREFERENCES)
+    try:
+        data = json.loads(preferences_path(cfg).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return dict(DEFAULT_PREFERENCES)
+    return _normalize_preferences(data)
+
+
+def save_preferences(cfg, updates):
+    if not isinstance(updates, dict):
+        raise Unsafe("偏好设置参数必须是对象")
+    unknown = set(updates) - set(DEFAULT_PREFERENCES)
+    if unknown:
+        raise Unsafe("未知的偏好设置项: " + ", ".join(sorted(unknown)))
+    merged = read_preferences(cfg)
+    if "scan_mode" in updates:
+        if updates["scan_mode"] not in SCAN_MODES:
+            raise Unsafe(f"不支持的扫描模式: {updates['scan_mode']!r}")
+        merged["scan_mode"] = updates["scan_mode"]
+    if "min_size_mb" in updates:
+        raw_min = updates["min_size_mb"]
+        if isinstance(raw_min, bool):
+            raise Unsafe("最小文件大小参数无效")
+        try:
+            min_mb = int(raw_min)
+        except (TypeError, ValueError) as e:
+            raise Unsafe("最小文件大小必须是整数") from e
+        if min_mb not in MIN_SIZE_OPTIONS:
+            raise Unsafe(f"不支持的最小文件大小阈值: {min_mb}")
+        merged["min_size_mb"] = min_mb
+    if "hwaccel" in updates:
+        if updates["hwaccel"] not in HWACCEL_MODES:
+            raise Unsafe(f"不支持的硬件加速选项: {updates['hwaccel']!r}")
+        merged["hwaccel"] = updates["hwaccel"]
+    if "perf_profile" in updates:
+        if updates["perf_profile"] not in PERF_PROFILES:
+            raise Unsafe(f"不支持的性能档位: {updates['perf_profile']!r}")
+        merged["perf_profile"] = updates["perf_profile"]
+    path = preferences_path(cfg)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_json(path, merged)
+    return merged
+
+
+def scan_options(cfg):
+    prefs = read_preferences(cfg)
+    mode = cfg["scan_mode"] if cfg.get("scan_mode") is not None else prefs["scan_mode"]
+    if mode not in SCAN_MODES:
+        raise Unsafe(f"不支持的扫描模式: {mode!r}")
+    raw_min = cfg["min_size_mb"] if cfg.get("min_size_mb") is not None else prefs["min_size_mb"]
+    if isinstance(raw_min, bool):
+        raise Unsafe("最小文件大小参数无效")
+    try:
+        min_mb = int(raw_min)
+    except (TypeError, ValueError) as e:
+        raise Unsafe("最小文件大小必须是整数") from e
+    if min_mb not in MIN_SIZE_OPTIONS:
+        raise Unsafe(f"不支持的最小文件大小阈值: {min_mb}")
+    return {"mode": mode, "min_size_mb": min_mb}
+
+
+def load_scan_options(db, scan_id):
+    row = db.execute("SELECT options FROM scans WHERE id=?", (scan_id,)).fetchone()
+    if not row or not row[0]:
+        return {"mode": "standard", "min_size_mb": 0}
+    try:
+        data = json.loads(row[0])
+        if isinstance(data, dict):
+            return {
+                "mode": data.get("mode") if data.get("mode") in SCAN_MODES else "standard",
+                "min_size_mb": int(data.get("min_size_mb") or 0),
+            }
+    except (ValueError, TypeError):
+        pass
+    return {"mode": "standard", "min_size_mb": 0}
+
+
+def match_params(opts=None):
+    if (opts or {}).get("mode") == "deep":
+        return 14, "deep"
+    return SIMILAR_MEAN_DISTANCE, "standard"
+
+
 @contextlib.contextmanager
 def state(cfg, exclusive=True):
     """DB + operation lock（锁实现在 tasks.oplock，Web 与 CLI 共用同一把）。
@@ -283,11 +475,14 @@ def state(cfg, exclusive=True):
         try:
             db.execute("PRAGMA journal_mode=WAL")
             db.execute("PRAGMA synchronous=NORMAL")
-            db.execute("CREATE TABLE IF NOT EXISTS scans(id TEXT PRIMARY KEY, config TEXT, roots TEXT, created TEXT, scope TEXT, summary TEXT)")
-            if "scope" not in {row[1] for row in db.execute("PRAGMA table_info(scans)")}:
+            db.execute("CREATE TABLE IF NOT EXISTS scans(id TEXT PRIMARY KEY, config TEXT, roots TEXT, created TEXT, scope TEXT, summary TEXT, options TEXT)")
+            cols = {row[1] for row in db.execute("PRAGMA table_info(scans)")}
+            if "scope" not in cols:
                 db.execute("ALTER TABLE scans ADD COLUMN scope TEXT")  # 旧库迁移：历史行 scope=NULL 即全部授权目录
-            if "summary" not in {row[1] for row in db.execute("PRAGMA table_info(scans)")}:
+            if "summary" not in cols:
                 db.execute("ALTER TABLE scans ADD COLUMN summary TEXT")  # §四D/P2：聚合摘要持久化（首页单一来源）；NULL=旧库行，读取时按需现算
+            if "options" not in cols:
+                db.execute("ALTER TABLE scans ADD COLUMN options TEXT")  # 扫描方式与最小体积阈值；NULL=旧库 standard/0
             db.execute("CREATE TABLE IF NOT EXISTS files(scan TEXT, key TEXT, record TEXT, PRIMARY KEY(scan,key))")
             db.execute("CREATE TABLE IF NOT EXISTS hashes(cache_key TEXT PRIMARY KEY, result TEXT)")
             db.execute("CREATE TABLE IF NOT EXISTS groups(scan TEXT, gid TEXT, kind TEXT, members TEXT, exacts TEXT, suggest TEXT, PRIMARY KEY(scan,gid))")
@@ -336,9 +531,203 @@ def resolve_tools(cfg):
     return cfg["_tools"]
 
 
-def run_tool(args, timeout=120):
-    # ponytail: single serial ffmpeg, one decode thread, low priority.
-    prefix = ["nice", "-n", "19"] if os.name == "posix" and shutil.which("nice") else []
+_HWACCEL_LOCK = threading.Lock()
+_HWACCEL_CACHE = {}
+_HWACCEL_TTL = 300.0
+_IONICE_OK = None
+_PERF_LOCAL = threading.local()
+
+
+def clear_hwaccel_cache():
+    with _HWACCEL_LOCK:
+        _HWACCEL_CACHE.clear()
+
+
+def _perf_profile(cfg):
+    prof = (cfg or {}).get("_perf_profile") or read_preferences(cfg)["perf_profile"]
+    return prof if prof in PERF_PROFILES else "eco"
+
+
+def _decode_threads(cfg):
+    prof = _perf_profile(cfg)
+    if prof == "eco":
+        return 1
+    if prof == "balanced":
+        return 2
+    return min(4, max(2, (os.cpu_count() or 2) // 2))
+
+
+def _ionice_available():
+    global _IONICE_OK
+    if _IONICE_OK is not None:
+        return _IONICE_OK
+    if sys.platform != "linux" or not shutil.which("ionice"):
+        _IONICE_OK = False
+        return False
+    try:
+        p = subprocess.run(["ionice", "-c", "2", "-n", "7", "true"], capture_output=True, timeout=5)
+        _IONICE_OK = p.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        _IONICE_OK = False
+    return _IONICE_OK
+
+
+@contextlib.contextmanager
+def _perf_context(cfg):
+    prev = getattr(_PERF_LOCAL, "profile", "eco")
+    _PERF_LOCAL.profile = _perf_profile(cfg)
+    try:
+        yield
+    finally:
+        _PERF_LOCAL.profile = prev
+
+
+def _candidate_hw_ffmpeg(cfg):
+    override = ((cfg or {}).get("probe") or {}).get("ffmpeg")
+    if override:
+        cand = override if Path(override).is_file() else (shutil.which(override) or "")
+        return [cand] if cand and os.access(cand, os.X_OK) else []
+    raw = [
+        "/usr/trim/lib/mediasrv/ffmpeg",
+        "/usr/lib/jellyfin-ffmpeg/ffmpeg",
+        shutil.which("ffmpeg"),
+        "/usr/bin/ffmpeg",
+        "/usr/local/bin/ffmpeg",
+        str(Path(__file__).resolve().parent / "bin" / "ffmpeg"),
+    ]
+    seen_real, out = set(), []
+    for item in raw:
+        if not item or not Path(item).is_file() or not os.access(item, os.X_OK):
+            continue
+        real = os.path.realpath(item)
+        if real not in seen_real:
+            seen_real.add(real)
+            out.append(item)
+    return out
+
+
+def detect_hwaccel(cfg=None, force=False):
+    override = ((cfg or {}).get("probe") or {}).get("ffmpeg") or ""
+    cache_key = (sys.platform, override)
+    if not force:
+        with _HWACCEL_LOCK:
+            cached = _HWACCEL_CACHE.get(cache_key)
+            if cached and time.monotonic() - cached[0] < _HWACCEL_TTL:
+                return json.loads(json.dumps(cached[1]))
+    dri_dir = Path("/dev/dri")
+    dri_devices = [str(p) for p in sorted(dri_dir.glob("renderD*"))] if dri_dir.is_dir() else []
+    dri_accessible = [d for d in dri_devices if os.access(d, os.R_OK | os.W_OK)]
+    nvidia_devices = [d for d in ("/dev/nvidia0", "/dev/nvidiactl") if Path(d).exists()]
+    nvidia_accessible = bool(nvidia_devices) and any(os.access(d, os.R_OK | os.W_OK) for d in nvidia_devices)
+    available, notes = [], []
+    if not dri_accessible and not nvidia_accessible:
+        if dri_devices:
+            notes.append("检测到显卡节点 " + "、".join(dri_devices) + "，但当前应用缺少读写权限（请安装包含 video/render 权限的新版或检查设备权限）")
+        else:
+            notes.append("未检测到可用的 GPU 显卡设备节点，使用 CPU 软解")
+        info = {"available": available, "dri_devices": dri_devices, "dri_accessible": dri_accessible,
+                "nvidia_accessible": nvidia_accessible, "notes": notes}
+        with _HWACCEL_LOCK:
+            _HWACCEL_CACHE[cache_key] = (time.monotonic(), info)
+        return info
+    found_backends = set()
+    smoke_frame = b"\x00" * (64 * 64 * 3 // 2)
+    for ff in _candidate_hw_ffmpeg(cfg):
+        try:
+            p = subprocess.run([ff, "-hide_banner", "-hwaccels"], capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", timeout=5)
+        except (OSError, subprocess.SubprocessError) as e:
+            notes.append(f"{ff} 探测失败: {safe_text(e)[:120]}")
+            continue
+        if p.returncode != 0:
+            continue
+        methods = {line.strip().lower() for line in p.stdout.splitlines() if line.strip() and ":" not in line}
+        if "vaapi" in methods and dri_accessible and "vaapi" not in found_backends:
+            for dev in dri_accessible:
+                try:
+                    t = subprocess.run([ff, "-v", "error", "-init_hw_device", f"vaapi=va:{dev}",
+                                        "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", "64x64", "-i", "-",
+                                        "-frames:v", "1", "-f", "null", "-"],
+                                       input=smoke_frame, capture_output=True, timeout=8)
+                    if t.returncode == 0:
+                        available.append({"backend": "vaapi", "ffmpeg": ff, "device": dev})
+                        found_backends.add("vaapi")
+                        break
+                    notes.append(f"VAAPI({dev}) 初始化失败: {t.stderr.decode('utf-8', 'replace').splitlines()[0][:120] if t.stderr else t.returncode}")
+                except (OSError, subprocess.SubprocessError) as e:
+                    notes.append(f"VAAPI({dev}) 探测超时或失败: {safe_text(e)[:120]}")
+        if "cuda" in methods and nvidia_accessible and "cuda" not in found_backends:
+            try:
+                t = subprocess.run([ff, "-v", "error", "-init_hw_device", "cuda=cu:0",
+                                    "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", "64x64", "-i", "-",
+                                    "-frames:v", "1", "-f", "null", "-"],
+                                   input=smoke_frame, capture_output=True, timeout=8)
+                if t.returncode == 0:
+                    available.append({"backend": "cuda", "ffmpeg": ff, "device": "0"})
+                    found_backends.add("cuda")
+                elif t.stderr:
+                    notes.append(f"CUDA 初始化失败: {t.stderr.decode('utf-8', 'replace').splitlines()[0][:120]}")
+            except (OSError, subprocess.SubprocessError) as e:
+                notes.append(f"CUDA 探测超时或失败: {safe_text(e)[:120]}")
+        if "qsv" in methods and dri_accessible and "qsv" not in found_backends:
+            for dev in dri_accessible:
+                try:
+                    t = subprocess.run([ff, "-v", "error", "-init_hw_device", f"qsv=hw:{dev}",
+                                        "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", "64x64", "-i", "-",
+                                        "-frames:v", "1", "-f", "null", "-"],
+                                       input=smoke_frame, capture_output=True, timeout=8)
+                    if t.returncode == 0:
+                        available.append({"backend": "qsv", "ffmpeg": ff, "device": dev})
+                        found_backends.add("qsv")
+                        break
+                    elif t.stderr:
+                        notes.append(f"QSV({dev}) 初始化失败: {t.stderr.decode('utf-8', 'replace').splitlines()[0][:120]}")
+                except (OSError, subprocess.SubprocessError) as e:
+                    notes.append(f"QSV({dev}) 探测超时或失败: {safe_text(e)[:120]}")
+    if not available and not notes:
+        notes.append("显卡设备节点可用，但系统 ffmpeg 未启用 VAAPI/CUDA/QSV 硬解，已自动使用 CPU 软解")
+    info = {"available": available, "dri_devices": dri_devices, "dri_accessible": dri_accessible,
+            "nvidia_accessible": nvidia_accessible, "notes": notes[:5]}
+    with _HWACCEL_LOCK:
+        _HWACCEL_CACHE[cache_key] = (time.monotonic(), info)
+    return info
+
+
+def select_hwaccel(cfg=None):
+    mode = (cfg or {}).get("_hwaccel") or read_preferences(cfg)["hwaccel"]
+    if mode == "cpu":
+        return None
+    avail = detect_hwaccel(cfg).get("available") or []
+    if mode == "auto":
+        for backend in ("vaapi", "cuda", "qsv"):
+            hit = next((item for item in avail if item["backend"] == backend), None)
+            if hit:
+                return hit
+        return None
+    return next((item for item in avail if item["backend"] == mode), None)
+
+
+def _hw_prefix(hw):
+    if not hw:
+        return []
+    b = hw["backend"]
+    if b == "vaapi":
+        return ["-hwaccel", "vaapi", "-hwaccel_device", hw["device"]]
+    if b == "cuda":
+        return ["-hwaccel", "cuda"]
+    if b == "qsv":
+        return ["-hwaccel", "qsv", "-qsv_device", hw["device"]]
+    return []
+
+
+def run_tool(args, timeout=120, perf_profile=None):
+    # ponytail: single serial ffmpeg, low CPU & I/O priority.
+    prof = perf_profile or getattr(_PERF_LOCAL, "profile", "eco")
+    prefix = []
+    if os.name == "posix" and shutil.which("nice"):
+        prefix.extend(["nice", "-n", "10" if prof == "fast" else "19"])
+    if prof != "fast" and _ionice_available():
+        prefix.extend(["ionice", "-c", "2", "-n", "7"])
     p = subprocess.run([*prefix, *args], capture_output=True, timeout=timeout)
     if p.returncode != 0:
         raise Unsafe(args[0].rsplit("/", 1)[-1] + " 失败: " + p.stderr.decode("utf-8", "replace").split("\n")[0][:200])
@@ -381,21 +770,21 @@ def hamming(a, b):
     return (a ^ b).bit_count()
 
 
-def duration_window(shorter):
-    """候选时长容差（Review 26.10.12 P1 统一口径）：取扫描候选侧原有的
-    max(5.0, 较短时长*0.02)，不调参；计划阶段原先的 min 口径会拒绝扫描
-    已发现并展示的相似组。"""
+def duration_window(shorter, tolerance="standard"):
+    """候选时长容差（Review 26.10.12 P1 统一口径）：standard 取
+    max(5.0, 较短时长*0.02)，deep 放宽至 max(15.0, 较短时长*0.05)。"""
+    if tolerance == "deep":
+        return max(15.0, shorter * 0.05)
     return max(5.0, shorter * 0.02)
 
 
-def pair_match(a, b):
+def pair_match(a, b, max_distance=SIMILAR_MEAN_DISTANCE, tolerance="standard"):
     """扫描与计划共用的两两直接匹配判断（Review 26.10.12 P0/P1/§四C）。
 
     输入是 files 表里的两条成员记录（sha256/vhash/meta），返回 None 或
     匹配依据：{"basis": "sha256"}（字节完全一致）或
     {"basis": "phash", "distance": d}（时长窗口内帧均值距离达标）。
-    候选容差与 pHash 阈值保持扫描侧原值；连通分组（A≈B≈C）不代表组内
-    两两 pair_match 成立——删除项必须与某个保留对象直接匹配。"""
+    连通分组（A≈B≈C）不代表组内两两 pair_match 成立——删除项必须与某个保留对象直接匹配。"""
     sa, sb = a.get("sha256"), b.get("sha256")
     if sa and sb and sa == sb:
         return {"basis": "sha256"}
@@ -403,10 +792,10 @@ def pair_match(a, b):
     if not va or not vb or a.get("meta", {}).get("error") or b.get("meta", {}).get("error"):
         return None
     da, db = a["meta"]["duration"], b["meta"]["duration"]
-    if abs(da - db) > duration_window(min(da, db)):
+    if abs(da - db) > duration_window(min(da, db), tolerance=tolerance):
         return None
     distance = sum(hamming(x, y) for x, y in zip(va, vb)) / len(FRAME_POSITIONS)
-    return {"basis": "phash", "distance": round(distance, 1)} if distance <= SIMILAR_MEAN_DISTANCE else None
+    return {"basis": "phash", "distance": round(distance, 1)} if distance <= max_distance else None
 
 
 def exact_subgroups(members, stored=None):
@@ -425,9 +814,22 @@ def exact_subgroups(members, stored=None):
 
 def frame_gray(cfg, path, position):
     ffmpeg, _ = resolve_tools(cfg)
-    out = run_tool([ffmpeg, "-v", "error", "-nostdin", "-ss", f"{position:.3f}", "-i", str(path),
-                    "-frames:v", "1", "-vf", "scale=32:32,format=gray", "-f", "rawvideo", "-",
-                    "-threads", "1"], timeout=180)
+    threads = str(_decode_threads(cfg))
+    hw = select_hwaccel(cfg)
+    base_tail = ["-ss", f"{position:.3f}", "-i", str(path),
+                 "-frames:v", "1", "-filter_threads", "1",
+                 "-vf", "scale=32:32,format=gray", "-threads", "1", "-f", "rawvideo", "-"]
+    with _perf_context(cfg):
+        if hw:
+            hw_cmd = [hw["ffmpeg"], "-v", "error", "-nostdin", *_hw_prefix(hw), "-threads", threads, *base_tail]
+            try:
+                out = run_tool(hw_cmd, timeout=180)
+                if len(out) == 1024:
+                    return out
+            except (Unsafe, OSError, subprocess.SubprocessError):
+                pass
+        cpu_cmd = [ffmpeg, "-v", "error", "-nostdin", "-threads", threads, *base_tail]
+        out = run_tool(cpu_cmd, timeout=180)
     if len(out) != 1024:
         raise Unsafe("帧提取失败（输出尺寸异常）")
     return out
@@ -435,9 +837,25 @@ def frame_gray(cfg, path, position):
 
 def thumbnail(cfg, path, position, name, folder="thumbs", width=320):
     ffmpeg, _ = resolve_tools(cfg)
-    out = run_tool([ffmpeg, "-v", "error", "-nostdin", "-ss", f"{position:.3f}", "-i", str(path),
-                    "-frames:v", "1", "-vf", f"scale={width}:-2", "-q:v", "5", "-f", "image2", "-c:v", "mjpeg",
-                    "-", "-threads", "1"], timeout=180)
+    threads = str(_decode_threads(cfg))
+    hw = select_hwaccel(cfg)
+    base_tail = ["-ss", f"{position:.3f}", "-i", str(path),
+                 "-frames:v", "1", "-filter_threads", "1",
+                 "-vf", f"scale={width}:-2", "-q:v", "5", "-threads", "1",
+                 "-f", "image2", "-c:v", "mjpeg", "-"]
+    with _perf_context(cfg):
+        out = b""
+        if hw:
+            hw_cmd = [hw["ffmpeg"], "-v", "error", "-nostdin", *_hw_prefix(hw), "-threads", threads, *base_tail]
+            try:
+                cand = run_tool(hw_cmd, timeout=180)
+                if cand.startswith(b"\xff\xd8"):
+                    out = cand
+            except (Unsafe, OSError, subprocess.SubprocessError):
+                out = b""
+        if not out:
+            cpu_cmd = [ffmpeg, "-v", "error", "-nostdin", "-threads", threads, *base_tail]
+            out = run_tool(cpu_cmd, timeout=180)
     if not out.startswith(b"\xff\xd8"):
         raise Unsafe("缩略图生成失败")
     target = Path(cfg["state_dir"]) / folder / name
@@ -503,12 +921,51 @@ def preview_frames(cfg, item, duration):
 
 def visual_fingerprint(cfg, path, duration):
     try:
-        return [phash(frame_gray(cfg, path, duration * p)) for p in FRAME_POSITIONS]
+        out = [phash(frame_gray(cfg, path, duration * p)) for p in FRAME_POSITIONS]
+        if _perf_profile(cfg) == "eco" and not select_hwaccel(cfg):
+            time.sleep(0.05)
+        return out
     except ImportError:
         raise Unsafe("numpy 未安装，无法计算视觉指纹（应用依赖安装不完整）")
 
 
-def fingerprint_cached(cfg, db, item, want_sha):
+def verify_hash_cached(cfg, db, item, mode="full"):
+    """纯哈希核对通道（供计划复核、执行预检及大文件碰撞预筛使用，绝不触发 ffprobe/ffmpeg）。"""
+    path = file_path(cfg, item)
+    current = snapshot(path.lstat())
+    expected = item.get("stat")
+    if expected is not None and current != expected:
+        raise Unsafe(f"文件在复核时发生变化: {key(item)}")
+    cache_key = digest({"v": HASH_CACHE_VERSION, "path": str(path), "stat": current})
+    cached = db.execute("SELECT result FROM hashes WHERE cache_key=?", (cache_key,)).fetchone()
+    result = json.loads(cached[0]) if cached else {}
+    changed = False
+    if mode == "full":
+        if "sha" not in result:
+            _, result["sha"] = fingerprint(cfg, item, expected)
+            changed = True
+        out = {"sha": result["sha"]}
+    else:
+        if "sample_sha" in result:
+            out = {"sample_sha": result["sample_sha"]}
+        elif "sha" in result:
+            out = {"sha": result["sha"]}
+        elif current["size"] <= SAMPLE_HASH_THRESHOLD:
+            _, result["sha"] = fingerprint(cfg, item, expected)
+            changed = True
+            out = {"sha": result["sha"]}
+        else:
+            _, result["sample_sha"] = sample_fingerprint(cfg, item, expected)
+            changed = True
+            out = {"sample_sha": result["sample_sha"]}
+    if changed:
+        stored = {k: value for k, value in result.items() if not k.endswith("_error")}
+        db.execute("INSERT OR REPLACE INTO hashes VALUES(?,?)", (cache_key, canonical(stored)))
+        db.commit()
+    return out
+
+
+def fingerprint_cached(cfg, db, item, want_sha, want_visual=True, want_meta=True, want_thumb=True):
     """Probe + pHash (+ optional sha256) with (path,stat) keyed cache.
 
     Review 26.10.12 P1/§四C 能力分级：元数据/视觉指纹/缩略图各自独立降级，
@@ -525,9 +982,9 @@ def fingerprint_cached(cfg, db, item, want_sha):
     cache_key = digest({"v": HASH_CACHE_VERSION, "path": str(path), "stat": current})
     cached = db.execute("SELECT result FROM hashes WHERE cache_key=?", (cache_key,)).fetchone()
     result = json.loads(cached[0]) if cached else {}
-    changed = cached is None
+    changed = False
     duration = result["meta"].get("duration") if "meta" in result else None
-    if "meta" not in result:
+    if want_meta and "meta" not in result:
         try:
             result["meta"] = probe_media(cfg, path)
             duration = result["meta"]["duration"]
@@ -535,13 +992,13 @@ def fingerprint_cached(cfg, db, item, want_sha):
             result["meta_error"] = str(e)[:240]
         changed = True
     # 抽帧/缩略图依赖 probe 得到的时长；元数据失败时无从取帧，不空转重试。
-    if "vhash" not in result and duration is not None:
+    if want_visual and "vhash" not in result and duration is not None:
         try:
             result["vhash"] = visual_fingerprint(cfg, path, duration)
         except (Unsafe, OSError, ValueError, subprocess.SubprocessError) as e:
             result["vhash_error"] = str(e)[:240]
         changed = True
-    if "thumb" not in result and duration is not None:
+    if want_thumb and "thumb" not in result and duration is not None:
         try:
             result["thumb"] = thumbnail(cfg, path, duration * FRAME_POSITIONS[2],
                                         cache_key[:32] + ".jpg")
@@ -552,7 +1009,7 @@ def fingerprint_cached(cfg, db, item, want_sha):
         # 真机验收 26.10.14 反馈3：缓存命中但缩略图文件已丢失（状态目录被
         # 清理/历史写失败）——记录里的名字不再无条件信任，按未命中重生成。
         result.pop("thumb")
-        if duration is not None:
+        if want_thumb and duration is not None:
             try:
                 result["thumb"] = thumbnail(cfg, path, duration * FRAME_POSITIONS[2],
                                             cache_key[:32] + ".jpg")
@@ -581,11 +1038,12 @@ def cancel_path(cfg):
 
 
 def write_progress(cfg, data):
+    clean = _sanitize_json(data)
     with contextlib.suppress(OSError):
-        atomic_json(progress_path(cfg), data)
+        atomic_json(progress_path(cfg), clean)
     # 任务侧镜像（Review 26.10.12 §四B）：cfg 带 _task_id（任务已被占用）时把
     # 阶段/进度同步进任务行；CLI 直跑（无任务上下文）行为不变。
-    tasks.reflect(cfg, data)
+    tasks.reflect(cfg, clean)
 
 
 def read_progress(cfg):
@@ -656,6 +1114,16 @@ def inventory(cfg):
 def _inventory(cfg):
     roots = root_identities(cfg)
     scope = scan_scope(cfg)
+    opts = scan_options(cfg)
+    scan_mode = opts["mode"]
+    min_size_mb = opts["min_size_mb"]
+    min_size_bytes = min_size_mb * 1024 * 1024
+    want_visual = scan_mode in ("standard", "deep")
+    want_meta = want_visual
+    want_thumb = want_visual
+    perf_prof = _perf_profile(cfg)
+    active_hw = select_hwaccel(cfg) if want_visual else None
+    hw_label = active_hw["backend"] if active_hw else ("none" if not want_visual else "cpu")
     scan_id = uuid.uuid4().hex
     started = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     cancel_path(cfg).unlink(missing_ok=True)
@@ -664,6 +1132,7 @@ def _inventory(cfg):
         effective = []  # 实际生效的扫描范围（存在且可遍历的起点），随结果入库
         fingerprint_errors = []
         skipped = set()
+        filtered_small = 0
         stopped_at = "discover"  # 取消时所在阶段（§三.2：结束状态给位置与数量）
         processed = 0            # 取消时指纹阶段已处理数
         last_tick = [0.0]
@@ -784,17 +1253,37 @@ def _inventory(cfg):
                 for start in start_points:
                     def walk_error(error):
                         # 读不了的子目录（如系统缩略图目录）：跳过并记录，不中止扫描。
-                        warnings.append("跳过不可读目录: " + str(error))
+                        warnings.append("跳过不可读目录: " + safe_text(error))
                     for folder, dirs, names in os.walk(start, followlinks=False, onerror=walk_error):
                         check_cancel(cfg)  # 目录遍历阶段响应停止（§三.2）
+                        if has_surrogates(str(folder)):
+                            dirs[:] = []
+                            warnings.append("跳过含非 UTF-8 编码字符的目录（请先在文件管理器重命名后再扫描）: " + safe_text(str(folder)))
+                            continue
                         # 阶段一「查找视频」：总数未知只报已发现数，不伪造百分比
                         tick({"scan_id": scan_id, "phase": "discover", "found": len(files),
-                              "done": 0, "total": 0, "current": str(folder), "started": started})
+                              "done": 0, "total": 0, "current": safe_text(str(folder)), "started": started})
                         base = Path(folder)
-                        dirs[:] = [n for n in dirs if not (base / n).is_symlink() and not excluded(cfg, owner(cfg, base / n), base / n)]
+                        kept_dirs = []
+                        for n in dirs:
+                            if has_surrogates(n):
+                                warnings.append("跳过含非 UTF-8 编码字符的目录（请先在文件管理器重命名后再扫描）: " + safe_text(str(base / n)))
+                                continue
+                            sub_path = base / n
+                            if not sub_path.is_symlink() and not excluded(cfg, owner(cfg, sub_path), sub_path):
+                                kept_dirs.append(n)
+                        dirs[:] = kept_dirs
                         for name in names:
                             check_cancel(cfg)  # 单目录海量文件时停止也不迟缓
+                            if has_surrogates(name):
+                                if Path(name).suffix.lower() in VIDEO_EXT:
+                                    warnings.append("跳过含非 UTF-8 编码字符的文件（请先在文件管理器重命名后再扫描）: " + safe_text(str(base / name)))
+                                continue
                             path = base / name
+                            if has_surrogates(str(path)):
+                                if path.suffix.lower() in VIDEO_EXT:
+                                    warnings.append("跳过含非 UTF-8 编码字符的文件（请先在文件管理器重命名后再扫描）: " + safe_text(str(path)))
+                                continue
                             if path.name.startswith(".vd-delete-") or path.suffix.lower() not in VIDEO_EXT or path.is_symlink() or str(path) in seen:
                                 continue
                             actual = owner(cfg, path)
@@ -804,45 +1293,83 @@ def _inventory(cfg):
                             try:
                                 file_path(cfg, item)
                                 item["stat"] = snapshot(path.lstat())
-                                files.append(item)
                                 seen.add(str(path))
+                                if min_size_bytes > 0 and item["stat"]["size"] < min_size_bytes:
+                                    filtered_small += 1
+                                    continue
+                                files.append(item)
                             except Unsafe:
                                 raise  # 越界/符号链接属于安全信号，仍拒绝
                             except OSError as e:
-                                warnings.append(f"跳过不可读文件: {e}")
+                                warnings.append(f"跳过不可读文件: {safe_text(e)}")
             # 阶段二「识别内容」：total 至此已知，done/total 是真实进度
-            write_progress(cfg, {"scan_id": scan_id, "phase": "fingerprint", "done": 0, "total": len(files), "current": "", "started": started})
             buckets = {}
             for item in files:
                 buckets.setdefault(item["stat"]["size"], []).append(item)
             dup_sizes = {size for size, bucket in buckets.items() if len(bucket) > 1}
+            need_full_sha = set()
+            large_dup_items = []
+            for size in dup_sizes:
+                if size <= SAMPLE_HASH_THRESHOLD:
+                    for it in buckets[size]:
+                        need_full_sha.add(key(it))
+                else:
+                    large_dup_items.extend(buckets[size])
+            if large_dup_items:
+                sample_buckets = {}
+                for it in large_dup_items:
+                    check_cancel(cfg)
+                    try:
+                        res = verify_hash_cached(cfg, db, it, mode="sample")
+                        sig = (it["stat"]["size"], res.get("sha") or res.get("sample_sha"))
+                        sample_buckets.setdefault(sig, []).append(it)
+                    except (Unsafe, OSError) as e:
+                        warnings.append(f"跳过指纹阶段变化的文件: {safe_text(key(it))}: {safe_text(e)[:120]}")
+                        skipped.add(key(it))
+                for grp in sample_buckets.values():
+                    if len(grp) > 1:
+                        for it in grp:
+                            need_full_sha.add(key(it))
+                if skipped:
+                    files = [item for item in files if key(item) not in skipped]
+            write_progress(cfg, {"scan_id": scan_id, "phase": "fingerprint", "done": 0, "total": len(files), "current": "", "started": started})
             stopped_at = "fingerprint"
+            last_fp_tick = [0.0]
             for done, item in enumerate(files, 1):
                 check_cancel(cfg)
                 processed = done
                 try:
-                    result = fingerprint_cached(cfg, db, item, item["stat"]["size"] in dup_sizes)
+                    result = fingerprint_cached(
+                        cfg, db, item, key(item) in need_full_sha,
+                        want_visual=want_visual, want_meta=want_meta, want_thumb=want_thumb,
+                    )
                 except (Unsafe, OSError) as e:
                     # §四C 单文件降级：扫描中消失/被替换的文件在处理当口就被发现
                     # （fingerprint_cached 逐文件 stat 复核），只从本轮剔除并记录，
                     # 不整轮失败——原先末尾的全量批量 re-stat 已由这一步取代（P2）。
                     # 越界/挂载类安全信号不在本路径——walk 阶段已拒，循环后的
                     # root_identities 复查仍立即停止。
-                    warnings.append(f"跳过指纹阶段变化的文件: {key(item)}: {str(e)[:120]}")
+                    warnings.append(f"跳过指纹阶段变化的文件: {safe_text(key(item))}: {safe_text(e)[:120]}")
                     skipped.add(key(item))
                     continue
                 item["sha256"] = result.get("sha")
-                item["meta"] = result.get("meta") or {"error": result.get("meta_error", "元数据读取失败")}
+                if want_meta:
+                    item["meta"] = result.get("meta") or {"error": result.get("meta_error", "元数据读取失败")}
+                else:
+                    item["meta"] = result.get("meta") or {"skipped": True}
                 item["vhash"] = result.get("vhash")
                 item["thumb"] = result.get("thumb")
                 if item["sha256"]:
                     live_sha.setdefault(item["sha256"], []).append(item)
                 if item["meta"].get("error"):
                     fingerprint_errors.append(key(item))
-                g_n, c_n, b_n = live_metrics(force=done == len(files))  # 末文件强制重算，小库不被节流卡旧值
-                write_progress(cfg, {"scan_id": scan_id, "phase": "fingerprint", "done": done, "total": len(files),
-                                     "current": key(item), "started": started,
-                                     "found": len(files), "dup_groups": g_n, "dup_clean": c_n, "dup_bytes": b_n})
+                now = time.monotonic()
+                if done == 1 or done == len(files) or now - last_fp_tick[0] >= 0.4:
+                    last_fp_tick[0] = now
+                    g_n, c_n, b_n = live_metrics(force=done == len(files))  # 末文件强制重算，小库不被节流卡旧值
+                    write_progress(cfg, {"scan_id": scan_id, "phase": "fingerprint", "done": done, "total": len(files),
+                                         "current": key(item), "started": started,
+                                         "found": len(files), "dup_groups": g_n, "dup_clean": c_n, "dup_bytes": b_n})
                 flush_live()
             # 被跳过的文件缺指纹数据，无从参与分组，从本轮剔除（下轮按新 stat 重扫）。
             if skipped:
@@ -878,7 +1405,8 @@ def _inventory(cfg):
         for indexes in by_sha.values():
             for j in indexes[1:]:
                 union(indexes[0], j)
-        visual_ids = [i for i, item in enumerate(files) if item.get("vhash") and not item["meta"].get("error")]
+        visual_ids = [i for i, item in enumerate(files) if item.get("vhash") and not item["meta"].get("error")] if want_visual else []
+        max_dist, tol = match_params(opts)
         # ponytail: O(k^2) inside the duration window per bucket; fine for
         # personal libraries, revisit if a window ever exceeds ~20k files.
         # 匹配判断统一走 pair_match（Review 26.10.12 P0/P1）：扫描与计划同一
@@ -898,11 +1426,11 @@ def _inventory(cfg):
                       "dup_groups": g_n, "dup_clean": c_n, "dup_bytes": b_n})
                 for bi in range(ai + 1, len(ordered)):
                     a, b = files[ordered[ai]], files[ordered[bi]]
-                    if b["meta"]["duration"] - a["meta"]["duration"] > duration_window(a["meta"]["duration"]):
+                    if b["meta"]["duration"] - a["meta"]["duration"] > duration_window(a["meta"]["duration"], tolerance=tol):
                         break  # 有序窗口剪枝，与 pair_match 的时长条件同一公式
                     if find(ordered[ai]) == find(ordered[bi]):
                         continue
-                    if pair_match(a, b):
+                    if pair_match(a, b, max_distance=max_dist, tolerance=tol):
                         union(ordered[ai], ordered[bi])
         except Cancelled:
             return _stopped()
@@ -943,13 +1471,16 @@ def _inventory(cfg):
                    "exact_groups": sum(g["kind"] == "exact" for g in groups),
                    "visual_groups": sum(g["kind"] == "visual" for g in groups),
                    "candidates": suggest_clean_total, "reclaim": reclaim_total,
+                   "scan_mode": scan_mode, "min_size_mb": min_size_mb, "filtered_small": filtered_small,
+                   "hwaccel": hw_label, "perf_profile": perf_prof,
                    "scan_warnings": len(warnings), "scan_warning_samples": warnings[:5],
                    "fingerprint_errors": len(fingerprint_errors), "fingerprint_error_samples": fingerprint_errors[:5],
                    "skipped_files": len(skipped), "skipped_samples": sorted(skipped)[:5],
                    "skipped_total": len(warnings) + len(fingerprint_errors)}
-        db.execute("INSERT INTO scans(id,config,roots,created,scope,summary) VALUES(?,?,?,?,?,?)",
+        db.execute("INSERT INTO scans(id,config,roots,created,scope,summary,options) VALUES(?,?,?,?,?,?,?)",
                    (scan_id, config_identity(cfg), canonical(roots), time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                    canonical(effective) if scope else None, canonical(summary)))
+                    canonical(effective) if scope else None, canonical(summary), canonical(opts)))
+        prune_old_scans(db, cfg)
         db.commit()
         write_progress(cfg, {"scan_id": scan_id, "phase": "done", "done": len(files), "total": len(files),
                              "current": "", "started": started, "summary": summary})
@@ -1058,12 +1589,15 @@ def export_audit(cfg, scan_id):
     with state(cfg, exclusive=False) as db:
         captured = load_scan(db, cfg, scan_id)
         groups = load_groups(db, scan_id)
+        scan_opts = load_scan_options(db, scan_id)
+    max_dist, tol = match_params(scan_opts)
     rows, details = [], {}
     for g in groups:
         members = [captured[k] for k in g["members"]]
         exacts = exact_subgroups(members, g.get("exacts"))
         # ponytail: 组内两两核对 O(k^2)；审计导出非交互路径，个人库组规模可接受。
-        fully_pairwise = all(pair_match(x, y) for i, x in enumerate(members) for y in members[i + 1:])
+        fully_pairwise = all(pair_match(x, y, max_distance=max_dist, tolerance=tol)
+                             for i, x in enumerate(members) for y in members[i + 1:])
         relation = "组内两两直接匹配" if fully_pairwise else "连通候选集合：存在不直接匹配的成员对（A≈B≈C 不代表 A≈C）"
         for item in members:
             root = next(r for r in cfg["roots"] if r["id"] == item["root"])
@@ -1074,7 +1608,7 @@ def export_audit(cfg, scan_id):
             for other in members:
                 if other is item:
                     continue
-                basis = pair_match(item, other)
+                basis = pair_match(item, other, max_distance=max_dist, tolerance=tol)
                 if basis and (best is None or basis.get("distance", 0) < best[0].get("distance", 0)):
                     best = (basis, other)
             distance = best[0].get("distance", 0) if best else "-"
@@ -1093,12 +1627,12 @@ def export_audit(cfg, scan_id):
             details[path] = {"类型": "字节完全重复" if g["kind"] == "exact" else "视觉相似候选，需人工判断",
                              "组内关系": relation,
                              "pHash 距离(直接匹配)": distance,
-                             "视觉指纹": "已计算" if visual else "缺失：该文件未能计算视觉指纹，不参与画面比对（如需比对请重新扫描）",
+                             "视觉指纹": ("已计算" if visual else ("极速精确模式未计算" if meta.get("skipped") else "缺失：该文件未能计算视觉指纹，不参与画面比对（如需比对请重新扫描）")),
                              "完全重复子组": "是" if any(key(item) in sub for sub in exacts) else "否",
                              "直接匹配说明": (f"与 {key(best[1])} 直接匹配（{'字节一致' if best[0]['basis'] == 'sha256' else '画面达标'}）"
                                               if best else "仅经传递关系入组，与组内成员均无直接匹配"),
                              "硬链接数量": item["stat"]["nlink"],
-                             "音轨字幕": [t for t in meta.get("tracks", [])] if not meta.get("error") else meta.get("error"),
+                             "音轨字幕": ("极速模式未读取" if meta.get("skipped") else ([t for t in meta.get("tracks", [])] if not meta.get("error") else meta.get("error"))),
                              "protected": protected}
     directory = Path(cfg["export_dir"])
     directory.mkdir(parents=True, exist_ok=True)
@@ -1141,7 +1675,7 @@ def browse_dirs(cfg, root_id, rel=""):
     no_links(base)
     result = []
     for entry in sorted(base.iterdir(), key=lambda p: p.name.lower()):
-        if entry.name.startswith(".") or entry.is_symlink() or not entry.is_dir():
+        if entry.name.startswith(".") or has_surrogates(entry.name) or entry.is_symlink() or not entry.is_dir():
             continue
         child_rel = entry.relative_to(Path(root["path"])).as_posix()
         if excluded(cfg, root, entry):
@@ -1150,13 +1684,23 @@ def browse_dirs(cfg, root_id, rel=""):
     return result
 
 
-def external_subtitles(cfg, item):
+def external_subtitles(cfg, item, dir_cache=None):
     """List same-stem sidecar subtitle filenames next to the item.
 
-    计划复核与批量建议（suggestions）共用同一口径；目录读取失败抛 OSError，
-    由调用方决定降级方式。"""
+    支持同名及多语种后缀（如 Movie.chs.srt、Movie.zh-CN.ass）；计划复核与
+    批量建议共用同一口径；目录读取失败抛 OSError，由调用方决定降级方式。"""
     fp = file_path(cfg, item)
-    return sorted(p.name for p in fp.parent.iterdir() if p.suffix.lower() in SIDECARS and p.stem == fp.stem)
+    parent = fp.parent
+    if dir_cache is not None and parent in dir_cache:
+        entries = dir_cache[parent]
+    else:
+        entries = list(parent.iterdir())
+        if dir_cache is not None:
+            dir_cache[parent] = entries
+    return sorted(
+        safe_text(p.name) for p in entries
+        if p.suffix.lower() in SIDECARS and (p.stem == fp.stem or p.stem.startswith(fp.stem + "."))
+    )
 
 
 def fmt_dur(seconds):
@@ -1191,6 +1735,8 @@ def compare_rows(cfg, members):
     同口径——供审阅/比较/确认页提示「存在差异需确认」）。"""
     def per(item, getter, missing="?"):
         meta = item.get("meta") or {}
+        if meta.get("skipped"):
+            return "极速模式未读取"
         if meta.get("error"):
             return "读取失败"
         return getter(meta) or missing
@@ -1201,10 +1747,11 @@ def compare_rows(cfg, members):
     def sub_tracks(meta):
         return [t for t in meta.get("tracks", []) if t.get("type") == "subtitle"]
 
+    dir_cache = {}
     exts, ext_failed = [], False
     for item in members:
         try:
-            exts.append("、".join(external_subtitles(cfg, item)) or "无")
+            exts.append("、".join(external_subtitles(cfg, item, dir_cache=dir_cache)) or "无")
         except OSError:
             exts.append("读取失败")
             ext_failed = True
@@ -1245,17 +1792,17 @@ def media_diff_notes(metas):
     def audios(m):
         return canonical([(t.get("language"), t.get("channels")) for t in m.get("tracks", []) if t.get("type") == "audio"])
 
-    def subs(m):
-        inner = canonical([t.get("language") for t in m.get("tracks", []) if t.get("type") == "subtitle"])
-        ext = canonical(m.get("external_subtitles")) if m.get("external_subtitles") is not None else None
-        return inner if ext is None else inner + "|" + ext
+    def inner_subs(m):
+        return canonical([t.get("language") for t in m.get("tracks", []) if t.get("type") == "subtitle"])
 
+    usable = [m for m in metas if not m.get("skipped")]
     notes = []
-    if len({audios(m) for m in metas}) > 1:
+    if len(usable) >= 2 and len({audios(m) for m in usable}) > 1:
         notes.append("音轨")
-    if len({subs(m) for m in metas}) > 1:
+    ext_vals = [canonical(m.get("external_subtitles")) for m in metas if m.get("external_subtitles") is not None]
+    if (len(usable) >= 2 and len({inner_subs(m) for m in usable}) > 1) or (len(ext_vals) >= 2 and len(set(ext_vals)) > 1):
         notes.append("字幕")
-    if len({round(m.get("duration") or 0, 1) for m in metas}) > 1:
+    if len(usable) >= 2 and len({round(m.get("duration") or 0, 1) for m in usable}) > 1:
         notes.append("时长")
     return notes
 
@@ -1280,6 +1827,7 @@ def suggest_members(cfg, members, exacts=None, stored=None):
     root_path = {r["id"]: r["path"] for r in cfg["roots"]}
     reference_ids = {r["id"] for r in cfg["roots"] if r["role"] == "reference"}
     by_key = {key(m): m for m in members}
+    dir_cache = {}
     clean, keep, skipped, covered = [], {}, [], set()
     for sub in exact_subgroups(members, exacts):
         covered.update(sub)
@@ -1289,9 +1837,15 @@ def suggest_members(cfg, members, exacts=None, stored=None):
             reason = "成员元数据读取异常（" + "、".join(bad[:2]) + (" 等" if len(bad) > 2 else "") + "），需人工判断"
         else:
             try:
-                # 比较各成员的外挂字幕后缀序列（stem 各自对应文件名，比文件名本身）
-                sidecars = {tuple(sorted(Path(n).suffix.lower() for n in external_subtitles(cfg, by_key[k])))
-                            for k in sub}
+                # 比较各成员的外挂字幕相对后缀标签（含语种段如 .chs.srt），
+                # 避免把 Movie.chs.srt 与 Movie.eng.srt 误判为同一字幕。
+                sidecars = {
+                    tuple(sorted(
+                        n[len(Path(by_key[k]["rel"]).stem):].lower()
+                        for n in external_subtitles(cfg, by_key[k], dir_cache=dir_cache)
+                    ))
+                    for k in sub
+                }
             except (OSError, Unsafe) as e:
                 reason = "外挂字幕检查失败（" + str(e).split("\n")[0][:120] + "），需人工判断"
             else:
@@ -1453,6 +2007,9 @@ def plan(cfg, scan_id, selections):
     with tasks.run(cfg, "plan", scan_id=scan_id) as task, state(cfg) as db:
         captured = load_scan(db, cfg, scan_id)
         groups = load_groups(db, scan_id)
+        scan_opts = load_scan_options(db, scan_id)
+        max_dist, tol = match_params(scan_opts)
+        dir_cache = {}
         unknown = set(selected) - set(captured)
         if unknown:
             raise Unsafe("选择包含扫描之外的文件: " + ", ".join(sorted(unknown)[:5]))
@@ -1465,6 +2022,7 @@ def plan(cfg, scan_id, selections):
         touched = [g for g in groups if any(k in selected for k in g["members"])]
         plan_total = sum(len(g["members"]) for g in touched)
         plan_done = 0
+        last_plan_tick = [0.0]
         write_progress(cfg, {"scan_id": scan_id, "phase": "planning", "done": 0, "total": plan_total,
                              "current": "", "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
         for group in groups:
@@ -1474,12 +2032,16 @@ def plan(cfg, scan_id, selections):
             verified = []
             for item in members:
                 plan_done += 1
-                write_progress(cfg, {"scan_id": scan_id, "phase": "planning", "done": plan_done, "total": plan_total,
-                                     "current": key(item), "started": ""})
-                # 复核走 (path,stat) 缓存：stat 未变即命中扫描时的 SHA，不再全量重读
-                # （内容被替换会改变 stat 而未命中；执行删除前 apply 仍会全量终检）。
+                now = time.monotonic()
+                if plan_done == 1 or plan_done == plan_total or now - last_plan_tick[0] >= 0.4:
+                    last_plan_tick[0] = now
+                    write_progress(cfg, {"scan_id": scan_id, "phase": "planning", "done": plan_done, "total": plan_total,
+                                         "current": key(item), "started": ""})
+                # 复核走纯哈希核对通道（绝不触发 ffprobe/ffmpeg）：完全重复与小文件
+                # 校验全量 SHA；大体积视觉相似组仅核对 4 区域采样哈希（命中缓存秒级完成）。
+                need_full = (group["kind"] == "exact") or bool(item.get("sha256")) or (item["stat"]["size"] <= SAMPLE_HASH_THRESHOLD)
                 try:
-                    result = fingerprint_cached(cfg, db, item, want_sha=True)
+                    result = verify_hash_cached(cfg, db, item, mode="full" if need_full else "sample")
                 except FileNotFoundError:
                     item["_skip"] = "文件已不存在（可能已被移动或删除）"
                     continue
@@ -1488,14 +2050,18 @@ def plan(cfg, scan_id, selections):
                         raise  # 越界/路径归属等安全信号仍整轮拒绝
                     item["_skip"] = "文件在扫描后已变化"
                     continue
-                sha = result["sha"]
-                if item.get("sha256") and item["sha256"] != sha:
-                    item["_skip"] = "文件在扫描后已变化（内容哈希与扫描结果不一致）"
-                    continue
-                item["sha256"] = sha
-                # 元数据用扫描缓存（stat 未变即有效）；外挂字幕便宜，重查一次。
+                if "sha" in result:
+                    sha = result["sha"]
+                    if item.get("sha256") and item["sha256"] != sha:
+                        item["_skip"] = "文件在扫描后已变化（内容哈希与扫描结果不一致）"
+                        continue
+                    item["sha256"] = sha
+                else:
+                    item["sha256"] = None
+                    item["sample_sha256"] = result["sample_sha"]
+                # 元数据用扫描缓存（stat 未变即有效）；外挂字幕目录缓存加速重查。
                 metadata = dict(item["meta"])
-                metadata["external_subtitles"] = external_subtitles(cfg, item)
+                metadata["external_subtitles"] = external_subtitles(cfg, item, dir_cache=dir_cache)
                 item["metadata"] = metadata
                 root = next(r for r in cfg["roots"] if r["id"] == item["root"])
                 protected = root["role"] == "reference" or item["stat"]["nlink"] > 1
@@ -1536,7 +2102,7 @@ def plan(cfg, scan_id, selections):
             for item in members:
                 if not item.get("selected"):
                     continue
-                hits = [(pair_match(item, kept), kept) for kept in keepers]
+                hits = [(pair_match(item, kept, max_distance=max_dist, tolerance=tol), kept) for kept in keepers]
                 hits = [(b, k) for b, k in hits if b]
                 if not hits:
                     why = ("该文件指纹信息不完整" if not item.get("vhash") or item["meta"].get("error")
@@ -1629,19 +2195,156 @@ def require_cleanup_available():
     return None
 
 
+def prune_old_scans(db, cfg, keep=15):
+    """修剪超出保留上限的历史扫描记录（保留最新 keep 次、未决计划关联扫描与活跃任务扫描），
+    防止 files/groups/drafts 随日常扫描无限膨胀；hashes 指纹缓存表保留以便重扫复用。"""
+    rows = db.execute("SELECT id FROM scans ORDER BY created DESC, rowid DESC").fetchall()
+    if len(rows) <= keep:
+        return 0
+    protected = {r[0] for r in rows[:keep]}
+    state_dir = Path(cfg["state_dir"])
+    for plan_file in state_dir.glob("*.plan.json"):
+        try:
+            doc = json.loads(plan_file.read_text(encoding="utf-8"))
+            if doc.get("scan_id"):
+                protected.add(doc["scan_id"])
+        except (OSError, ValueError, TypeError):
+            pass
+    with contextlib.suppress(sqlite3.Error):
+        for r in db.execute("SELECT scan_id FROM tasks WHERE status IN ('running','stopping') AND scan_id != ''"):
+            protected.add(r[0])
+    stale = [r[0] for r in rows if r[0] not in protected]
+    for sid in stale:
+        for table, col in (("files", "scan"), ("groups", "scan"), ("drafts", "scan"), ("scans", "id")):
+            db.execute(f"DELETE FROM {table} WHERE {col}=?", (sid,))
+    return len(stale)
+
+
+def cleanup_orphan_cache(cfg):
+    """清理不再被任何已保存扫描引用的孤儿缩略图与多帧预览缓存。"""
+    with state(cfg, exclusive=True) as db:
+        rows = db.execute("SELECT record FROM files").fetchall()
+        keep_thumbs, keep_previews = set(), set()
+        for (raw,) in rows:
+            try:
+                rec = json.loads(raw)
+            except (ValueError, TypeError):
+                continue
+            if rec.get("thumb"):
+                keep_thumbs.add(rec["thumb"])
+            with contextlib.suppress(Unsafe, OSError):
+                keep_previews.add(preview_cache_stem(cfg, rec))
+    state_dir = Path(cfg["state_dir"])
+    removed_thumbs = removed_previews = freed_bytes = 0
+    thumbs_dir = state_dir / "thumbs"
+    if thumbs_dir.is_dir():
+        for p in thumbs_dir.iterdir():
+            if p.is_file() and p.name not in keep_thumbs:
+                with contextlib.suppress(OSError):
+                    freed_bytes += p.stat().st_size
+                    p.unlink()
+                    removed_thumbs += 1
+    previews_dir = state_dir / "previews"
+    if previews_dir.is_dir():
+        for p in previews_dir.iterdir():
+            if not p.is_file():
+                continue
+            stem = p.stem.split("-", 1)[0]
+            if stem not in keep_previews:
+                with contextlib.suppress(OSError):
+                    freed_bytes += p.stat().st_size
+                    p.unlink()
+                    removed_previews += 1
+    return {"removed_thumbs": removed_thumbs, "removed_previews": removed_previews, "freed_bytes": freed_bytes}
+
+
+def export_apply_report(cfg, plan_id, document, journal):
+    """将删除执行明细同步导出到共享目录 export_dir，供用户在文件管理器随时核对。"""
+    directory = Path(cfg["export_dir"])
+    directory.mkdir(parents=True, exist_ok=True)
+    by_key = {key(m): m for g in document.get("groups", []) for m in g.get("delete", [])}
+    rows, details = [], {}
+    for ev in journal.get("events", []):
+        k = ev.get("key", "")
+        item = by_key.get(k)
+        if item:
+            path = display_path(cfg, item["root"], item["rel"])
+            size = item.get("stat", {}).get("size")
+            meta = item.get("metadata") or item.get("meta") or {}
+        else:
+            root_id, _, rel = k.partition(":")
+            try:
+                path = display_path(cfg, root_id, rel)
+            except StopIteration:
+                path = k
+            size = ev.get("bytes")
+            meta = {}
+        rows.append({
+            "GroupId": ev.get("status", "-"),
+            "Path": path,
+            "SizeBytes": size,
+            "Duration": round(meta["duration"], 3) if meta.get("duration") else None,
+            "Resolution": f"{meta.get('width') or '?'}x{meta.get('height') or '?'}",
+            "Distance": ev.get("utc", "-"),
+        })
+        details[path] = {"状态": ev.get("status"), "大小(字节)": size, "时间(UTC)": ev.get("utc"),
+                         "说明": ev.get("message", "已永久删除")}
+    pending = journal.get("pending")
+    if isinstance(pending, dict) and pending.get("key"):
+        pk = pending["key"]
+        item = by_key.get(pk)
+        path = display_path(cfg, item["root"], item["rel"]) if item else pk
+        rows.append({"GroupId": "pending", "Path": path, "SizeBytes": item["stat"]["size"] if item else None,
+                     "Duration": None, "Resolution": "-", "Distance": "-"})
+        details[path] = {"状态": "pending", "暂存文件": pending.get("hold", ""), "说明": "删除中断，需人工核实"}
+    csv_path = directory / f"{plan_id}-delete-log.csv"
+    with csv_path.open("w", encoding="utf-8-sig", newline="") as f:
+        writer = csv.DictWriter(f, ["Status", "Path", "SizeBytes", "TimestampUTC", "Message"])
+        writer.writeheader()
+        for ev in journal.get("events", []):
+            k = ev.get("key", "")
+            item = by_key.get(k)
+            path = display_path(cfg, item["root"], item["rel"]) if item else k
+            writer.writerow({
+                "Status": ev.get("status", ""),
+                "Path": path,
+                "SizeBytes": ev.get("bytes", item["stat"]["size"] if item else ""),
+                "TimestampUTC": ev.get("utc", ""),
+                "Message": ev.get("message", ""),
+            })
+    html_path = directory / f"{plan_id}-delete-report.html"
+    write_review(html_path, f"清理执行明细（计划 {plan_id[:8]}）", rows, details)
+    return {"report": str(html_path), "csv": str(csv_path)}
+
+
+def validate_apply_preconditions(cfg, plan_id, execute=False, confirm=None):
+    """占用任务前的前置校验：编号形状、Linux 真实删除门禁与计划文件完整性。"""
+    if not re.fullmatch(r"[a-f0-9]{64}", plan_id):
+        raise Unsafe("计划编号格式不正确")
+    if execute:
+        # 引擎层封口先于 Linux/confirm 校验与任务占用：禁用状态不产生 apply 任务行。
+        require_cleanup_available()
+        if confirm != plan_id or sys.platform != "linux":
+            raise Unsafe("执行删除需要 Linux，以及与计划编号完全一致的 --confirm")
+        plan_path = Path(cfg["state_dir"]) / f"{plan_id}.plan.json"
+        if not plan_path.is_file():
+            raise Unsafe("找不到对应的清理计划文件，请重新生成计划")
+        try:
+            document = json.loads(plan_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            raise Unsafe("清理计划文件无法读取或已损坏，请重新生成计划") from e
+        payload = {k: v for k, v in document.items() if k != "id"}
+        if document.get("id") != plan_id or digest(payload) != plan_id or document.get("config") != config_identity(cfg):
+            raise Unsafe("计划文件或目录配置已被修改")
+
+
 def apply(cfg, plan_id, execute=False, confirm=None):
     """预演/执行计划。真执行接入任务协调（§四B）：占用/收养任务，结束把完整
     结果落任务行；中途结束（异常/中断）结合 journal 经 tasks.apply_outcome
     定级 verify（不可证未执行）/partial/failed。预演是
     只读校验，不占任务也不持锁（与计划任务同进程先后调用，不能嵌套占用）。
     删除语义本身（原子暂存/journal/终检）不变。"""
-    if not re.fullmatch(r"[a-f0-9]{64}", plan_id):
-        raise Unsafe("计划编号格式不正确")
-    if execute:
-        # 引擎层封口先于 Linux/confirm 校验与任务占用：禁用状态不产生 apply 任务行。
-        require_cleanup_available()
-        if confirm != plan_id or os.name != "posix":
-            raise Unsafe("执行删除需要 Linux，以及与计划编号完全一致的 --confirm")
+    validate_apply_preconditions(cfg, plan_id, execute=execute, confirm=confirm)
     if not execute:
         return _apply(cfg, plan_id, False)
     with tasks.run(cfg, "apply", plan_id=plan_id) as task:
@@ -1654,6 +2357,8 @@ def _apply(cfg, plan_id, execute):
     # 真实执行体同样过门禁：绕过 apply 的内部调用也拒绝（预演不受影响）。
     if execute:
         require_cleanup_available()
+        if sys.platform != "linux":
+            raise Unsafe("执行删除需要 Linux，以及与计划编号完全一致的 --confirm")
     # 仅真正删除时持排它锁（互斥删除）；预演(dry_run)是长耗时的只读校验，
     # 无锁运行——否则大库预演期间整个应用被阻塞（真机 Errno 11）。
     with state(cfg, exclusive=execute) as db:
@@ -1701,12 +2406,21 @@ def _apply(cfg, plan_id, execute):
                 file_path(cfg, item)
                 if ident in done:
                     continue
-                # 预检统一走 (path,stat) 缓存：扫描/计划时已算过 SHA，stat 未变
-                # 即命中（内容被替换会因 stat 变化未命中并触发全量读+拒绝）。
-                # 真正删除前的内容级终检在下方改名锁定后进行（保留）。
-                sha = fingerprint_cached(cfg, db, item, want_sha=True)["sha"]
-                if sha != item["sha256"]:
-                    raise Unsafe("文件内容发生变化，整批预检失败")
+                # 预检统一走纯哈希缓存：stat 未变即命中（内容被替换会因 stat 变化
+                # 未命中并触发读取+拒绝）；真正删除前的内容级终检在下方改名锁定后进行。
+                if item.get("sha256"):
+                    sha = verify_hash_cached(cfg, db, item, mode="full")["sha"]
+                    if sha != item["sha256"]:
+                        raise Unsafe("文件内容发生变化，整批预检失败")
+                elif item.get("sample_sha256"):
+                    res = verify_hash_cached(cfg, db, item, mode="sample")
+                    actual_sample = res.get("sample_sha")
+                    if actual_sample is None:
+                        _, actual_sample = sample_fingerprint(cfg, item, item["stat"])
+                    if actual_sample != item["sample_sha256"]:
+                        raise Unsafe("文件内容发生变化，整批预检失败")
+                else:
+                    raise Unsafe("计划缺少内容哈希校验值")
             for item in group["delete"]:
                 root = next(r for r in cfg["roots"] if r["id"] == item["root"])
                 if root["role"] != "cleanup" or item["stat"]["nlink"] != 1:
@@ -1761,12 +2475,19 @@ def _apply(cfg, plan_id, execute):
                         if any(actual[k] != item["stat"][k] for k in ("dev", "ino", "size", "mtime_ns", "nlink")):
                             raise Unsafe("原子暂存时目标被替换，保留该文件并停止")
                         os.lseek(fd, 0, os.SEEK_SET)
-                        sha = hashlib.sha256()
                         stable = snapshot(os.fstat(fd))
-                        while chunk := os.read(fd, 4 * 1024 * 1024):
-                            sha.update(chunk)
-                        if snapshot(os.fstat(fd)) != stable or sha.hexdigest() != item["sha256"]:
-                            raise Unsafe("暂存文件内容变化，保留文件并停止")
+                        if item.get("sha256"):
+                            sha = hashlib.sha256()
+                            while chunk := os.read(fd, 4 * 1024 * 1024):
+                                sha.update(chunk)
+                            if snapshot(os.fstat(fd)) != stable or sha.hexdigest() != item["sha256"]:
+                                raise Unsafe("暂存文件内容变化，保留文件并停止")
+                        elif item.get("sample_sha256"):
+                            actual_sample = sample_fingerprint_fd(fd, stable["size"])
+                            if snapshot(os.fstat(fd)) != stable or actual_sample != item["sample_sha256"]:
+                                raise Unsafe("暂存文件内容变化，保留文件并停止")
+                        else:
+                            raise Unsafe("计划缺少内容哈希校验值")
                         for kept in keepers:
                             if snapshot(file_path(cfg, kept).lstat()) != kept["stat"]:
                                 raise Unsafe("删除前保留文件发生变化")
@@ -1796,8 +2517,17 @@ def _apply(cfg, plan_id, execute):
             except Exception as e:
                 journal["events"].append({"key": key(item), "status": "error", "message": str(e), "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
                 atomic_json(journal_path, journal)
+                with contextlib.suppress(OSError):
+                    export_apply_report(cfg, plan_id, document, journal)
                 raise Unsafe(f"清理中止，已完成项目见日志 {journal_path}: {e}") from e
-        return {"dry_run": False, "plan_id": plan_id, "deleted_files": len(targets), "logical_bytes": sum(i["stat"]["size"] for i, _ in targets), "free_bytes_before": before, "free_bytes_after": free_space(cfg), "journal": str(journal_path), "note": "空闲容量变化受快照、其他进程与延迟回收影响，不代表本次清理的独立物理收益"}
+        export_report = None
+        export_error = None
+        try:
+            exported = export_apply_report(cfg, plan_id, document, journal)
+            export_report = exported["report"]
+        except OSError as e:
+            export_error = f"删除明细写入共享目录失败: {e}"
+        return {"dry_run": False, "plan_id": plan_id, "deleted_files": len(targets), "logical_bytes": sum(i["stat"]["size"] for i, _ in targets), "free_bytes_before": before, "free_bytes_after": free_space(cfg), "journal": str(journal_path), "export_report": export_report, "export_error": export_error, "note": "空闲容量变化受快照、其他进程与延迟回收影响，不代表本次清理的独立物理收益"}
 
 
 # --- fpk install/config hook ----------------------------------------------------

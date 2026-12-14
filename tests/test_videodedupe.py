@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -15,7 +16,7 @@ import tasks
 class SafetyTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.base = Path(self.tmp.name)
+        self.base = Path(self.tmp.name).resolve()
         self.media = self.base / "视频 空间"
         self.ref = self.base / "archive"
         self.media.mkdir()
@@ -114,7 +115,7 @@ class SafetyTests(unittest.TestCase):
         with self.assertRaises(v.Unsafe):
             v.plan(self.cfg, scan["scan_id"], [{"root": "movies", "rel": "不存在.mp4"}])
 
-    @unittest.skipUnless(os.name == "posix", "O_PATH / directory modes are POSIX-only")
+    @unittest.skipUnless(sys.platform == "linux", "permanent deletion is Linux-only")
     def test_anchored_survives_traverse_only_ancestor(self):
         # 真机场景：飞牛 ACL 对祖先卷只给 traverse(x) 不给 list(r)，
         # anchored 的中间目录必须用 O_PATH 打开（Errno 13 回归）。
@@ -144,6 +145,26 @@ class SafetyTests(unittest.TestCase):
             self.assertTrue(keeper.exists())
         finally:
             vol.chmod(0o755)  # 让 TemporaryDirectory 能清理
+
+    @unittest.skipUnless(os.name == "posix", "directory modes are POSIX-only")
+    def test_anchored_read_survives_traverse_only_ancestor_posix(self):
+        vol = self.base / "vol7-posix"
+        media = vol / "1000" / "media"
+        media.mkdir(parents=True)
+        target = media / "traverse-only.mp4"
+        target.write_bytes(b"same-bytes" * 4)
+        vol.chmod(0o111)
+        try:
+            cfg = {"state_dir": str(self.base / "state-posix"), "roots": [{"id": "m", "path": str(media), "role": "cleanup", "exclude": []}]}
+            cpath = self.base / "c-posix.json"
+            v.atomic_json(cpath, cfg)
+            cfg = v.read_config(cpath)
+            scan = v.inventory(cfg)
+            self.assertEqual(scan["files"], 1)
+            _, sha = v.fingerprint(cfg, {"root": "m", "rel": "traverse-only.mp4"})
+            self.assertEqual(len(sha), 64)
+        finally:
+            vol.chmod(0o755)
 
     def test_symlink_rejected(self):
         self.copies()
@@ -527,7 +548,7 @@ class SafetyTests(unittest.TestCase):
             result = v.apply(self.cfg, plan["plan_id"])  # dry-run 预演
         self.assertEqual(result["remaining_files"], 1)
 
-    @unittest.skipUnless(os.name == "posix", "permanent deletion is Linux-only")
+    @unittest.skipUnless(sys.platform == "linux", "permanent deletion is Linux-only")
     def test_execute_and_idempotent_retry(self):
         a, b, _, plan = self.make_plan()
         # 2026-10-23 产品决策放行后真实执行走既有执行器（原子暂存/journal/幂等）
@@ -543,7 +564,7 @@ class SafetyTests(unittest.TestCase):
             v.apply(self.cfg, plan["plan_id"], True, "wrong")
         self.assertTrue(a.exists())
 
-    @unittest.skipUnless(os.name == "posix", "permanent deletion is Linux-only")
+    @unittest.skipUnless(sys.platform == "linux", "permanent deletion is Linux-only")
     def test_execute_tolerates_roots_added_after_scan(self):
         # 真机 2026-10-23：扫描后在应用中心新增授权文件夹 → 执行误报「挂载目录
         # 发生变化」中止（apply 沿用全量根比对，与 scan_guard 3.0.1 放宽语义
@@ -571,8 +592,12 @@ class SafetyTests(unittest.TestCase):
         with self.assertRaises(v.Unsafe):
             v.apply(self.cfg, "a" * 64, True, "wrong")
         self.assertIsNone(tasks.latest(self.cfg, "apply"))
+        with patch.object(v.sys, "platform", "darwin"):
+            with self.assertRaisesRegex(v.Unsafe, "Linux"):
+                v.apply(self.cfg, "a" * 64, True, "a" * 64)
+            self.assertIsNone(tasks.latest(self.cfg, "apply"))
 
-    @unittest.skipUnless(os.name == "posix", "atomic claim is Linux-only")
+    @unittest.skipUnless(sys.platform == "linux", "atomic claim is Linux-only")
     def test_atomic_claim_preserves_replacement(self):
         a, b, _, plan = self.make_plan()
         old = a.read_bytes()
@@ -592,7 +617,7 @@ class SafetyTests(unittest.TestCase):
         self.assertTrue(a.read_bytes().startswith(b"replacement"))
         self.assertTrue(b.exists())
 
-    @unittest.skipUnless(os.name == "posix", "permanent deletion is Linux-only")
+    @unittest.skipUnless(sys.platform == "linux", "permanent deletion is Linux-only")
     def test_crash_after_unlink_recovers_journal(self):
         a, b, _, plan = self.make_plan()
         real_write = v.atomic_json
@@ -606,7 +631,7 @@ class SafetyTests(unittest.TestCase):
         self.assertTrue(b.exists())
         self.assertEqual(v.apply(self.cfg, plan["plan_id"], True, plan["plan_id"])["deleted_files"], 0)
 
-    @unittest.skipUnless(os.name == "posix", "permanent deletion is Linux-only")
+    @unittest.skipUnless(sys.platform == "linux", "permanent deletion is Linux-only")
     def test_mid_batch_error_preserves_remaining_and_stops(self):
         a, b = self.copies()
         second = self.media / "second.mp4"
@@ -641,7 +666,7 @@ class MatchRuleTests(unittest.TestCase):
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.base = Path(self.tmp.name)
+        self.base = Path(self.tmp.name).resolve()
         self.media = self.base / "media"
         self.media.mkdir()
         self.cfg = {"state_dir": str(self.base / "state"),
@@ -844,7 +869,7 @@ class BatchSuggestionTests(unittest.TestCase):
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.base = Path(self.tmp.name)
+        self.base = Path(self.tmp.name).resolve()
         self.media = self.base / "media"
         self.ref = self.base / "ref"
         self.media.mkdir()
@@ -978,6 +1003,19 @@ class BatchSuggestionTests(unittest.TestCase):
         self.assertEqual(s["skipped"], [])
         self.assertEqual(s["clean"], ["movies:zeta.mp4"])
 
+    def test_multilang_subtitle_suffix_detected_and_skipped(self):
+        # 多语种外挂字幕（如 .chs.srt vs .eng.srt / 无字幕）必须识别并拦截批量清理
+        self.add_file("movies", "alpha.mp4", b"A" * 160)
+        self.add_file("movies", "zeta.mp4", b"A" * 160)
+        (self.media / "alpha.chs.srt").write_text("1", encoding="utf-8")
+        (self.media / "zeta.eng.srt").write_text("1", encoding="utf-8")
+        with self.patched():
+            scan = v.inventory(self.cfg)
+        s = self.one(scan)
+        self.assertEqual(s["clean"], [])
+        self.assertEqual(len(s["skipped"]), 1)
+        self.assertIn("外挂字幕不一致", s["skipped"][0]["reason"])
+
     def test_metadata_error_skips_subgroup(self):
         # 元数据读取异常的成员：不足以放心批量处理 → 子组跳过并列出成员与原因
         self.add_file("movies", "ok.mp4", b"A" * 160)
@@ -1012,7 +1050,7 @@ class ReviewDraftTests(unittest.TestCase):
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.base = Path(self.tmp.name)
+        self.base = Path(self.tmp.name).resolve()
         self.media = self.base / "media"
         self.media.mkdir()
         self.config = self.base / "config.json"
@@ -1181,7 +1219,7 @@ class CapabilityCacheTests(unittest.TestCase):
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.base = Path(self.tmp.name)
+        self.base = Path(self.tmp.name).resolve()
         self.media = self.base / "media"
         self.media.mkdir()
         self.cfg = {"state_dir": str(self.base / "state"),
@@ -1315,7 +1353,7 @@ class ScanProgressTests(unittest.TestCase):
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.base = Path(self.tmp.name)
+        self.base = Path(self.tmp.name).resolve()
         self.media = self.base / "media"
         self.media.mkdir()
         self.cfg = {"state_dir": str(self.base / "state"),
@@ -1476,7 +1514,7 @@ class TaskCoordinationTests(unittest.TestCase):
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.base = Path(self.tmp.name)
+        self.base = Path(self.tmp.name).resolve()
         self.media = self.base / "media"
         self.media.mkdir()
         self.cfg = {"state_dir": str(self.base / "state"),
@@ -1849,7 +1887,7 @@ class PreviewFramesTests(unittest.TestCase):
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.base = Path(self.tmp.name)
+        self.base = Path(self.tmp.name).resolve()
         self.media = self.base / "media"
         self.media.mkdir()
         self.cfg = {"state_dir": str(self.base / "state"),
@@ -1930,20 +1968,21 @@ class PreviewFramesTests(unittest.TestCase):
         self.assertTrue(all("img" in f and "error" not in f for f in frames))
 
     def test_ffmpeg_args_serial_low_priority_shape(self):
-        # 抽帧参数构造（ffmpeg 本体桩替）：-ss 前置定位 + 单帧 + 640 宽 + -threads 1
+        # 抽帧参数构造（ffmpeg 本体桩替）：-threads 位于 -i 之前 + -filter_threads 1 + -ss 前置定位 + 640 宽
         args_log = []
 
         def run_tool(args, timeout=120):
             args_log.append(list(args))
             return b"\xff\xd8fake-jpeg"
-        with patch.object(v, "run_tool", run_tool):
+        with patch.object(v, "run_tool", run_tool), patch.object(v, "select_hwaccel", return_value=None):
             v.preview_frames(self.cfg, {"root": "movies", "rel": "a.mp4"}, 100.0)
         self.assertEqual(len(args_log), 5)
         target = str(self.media / "a.mp4")
         for args, t in zip(args_log, ["10.000", "25.000", "50.000", "75.000", "90.000"]):
-            self.assertEqual(args[1:], ["-v", "error", "-nostdin", "-ss", t, "-i", target,
-                                        "-frames:v", "1", "-vf", "scale=640:-2", "-q:v", "5",
-                                        "-f", "image2", "-c:v", "mjpeg", "-", "-threads", "1"])
+            self.assertLess(args.index("-threads"), args.index("-i"))
+            self.assertEqual(args[1:], ["-v", "error", "-nostdin", "-threads", "1", "-ss", t, "-i", target,
+                                        "-frames:v", "1", "-filter_threads", "1", "-vf", "scale=640:-2",
+                                        "-q:v", "5", "-threads", "1", "-f", "image2", "-c:v", "mjpeg", "-"])
 
     def test_invalid_duration_refused(self):
         with patch.object(v, "thumbnail", self.fake_thumbnail([])):
@@ -1962,6 +2001,256 @@ class PreviewFramesTests(unittest.TestCase):
              patch.object(v, "preview_frames") as preview:
             v.inventory(self.cfg)
         preview.assert_not_called()
+
+    def test_prune_old_scans_and_cleanup_orphan_cache(self):
+        with patch.object(v, "probe_media", lambda cfg, path: {
+            "duration": 100.0, "width": 640, "height": 360, "codec": "h264",
+            "fps": "24/1", "bitrate": "1000000", "tracks": []}), \
+             patch.object(v, "visual_fingerprint", lambda cfg, path, duration: [0] * len(v.FRAME_POSITIONS)), \
+             patch.object(v, "thumbnail", lambda cfg, path, position, name: (
+                 (Path(cfg["state_dir"]) / "thumbs" / name).parent.mkdir(parents=True, exist_ok=True),
+                 (Path(cfg["state_dir"]) / "thumbs" / name).write_bytes(b"\xff\xd8thumb"),
+                 name)[2]):
+            scan = v.inventory(self.cfg)
+        thumbs = Path(self.cfg["state_dir"]) / "thumbs"
+        previews = Path(self.cfg["state_dir"]) / "previews"
+        previews.mkdir(parents=True, exist_ok=True)
+        orphan_thumb = thumbs / "orphan.jpg"
+        orphan_thumb.write_bytes(b"old")
+        orphan_preview = previews / ("0" * 32 + "-0.jpg")
+        orphan_preview.write_bytes(b"old")
+        with v.state(self.cfg) as db:
+            for i in range(18):
+                sid = f"{i:032x}"
+                db.execute("INSERT INTO scans(id,config,roots,created,scope,summary) VALUES(?,?,?,?,NULL,NULL)",
+                           (sid, "c", "{}", f"2026-01-01T00:00:{i:02d}Z"))
+            pruned = v.prune_old_scans(db, self.cfg, keep=15)
+            db.commit()
+            self.assertEqual(pruned, 4)
+            self.assertEqual(db.execute("SELECT count(*) FROM scans").fetchone()[0], 15)
+        res = v.cleanup_orphan_cache(self.cfg)
+        self.assertGreaterEqual(res["removed_thumbs"], 1)
+        self.assertGreaterEqual(res["removed_previews"], 1)
+        self.assertFalse(orphan_thumb.exists())
+        self.assertFalse(orphan_preview.exists())
+
+    def test_export_apply_report_written(self):
+        doc = {"id": "a" * 64, "groups": [{"group": "g1", "kind": "exact",
+               "delete": [{"root": "movies", "rel": "a.mp4", "stat": {"size": 140}, "meta": {"duration": 10.0, "width": 640, "height": 360}}],
+               "keep": []}]}
+        journal = {"plan_id": "a" * 64, "events": [{"key": "movies:a.mp4", "status": "deleted", "bytes": 140, "utc": "2026-12-06T00:00:00Z"}], "pending": None}
+        out = v.export_apply_report(self.cfg, "a" * 64, doc, journal)
+        self.assertTrue(Path(out["report"]).is_file())
+        self.assertTrue(Path(out["csv"]).is_file())
+        self.assertIn("a.mp4", Path(out["report"]).read_text(encoding="utf-8"))
+
+
+class V320OptimizationTests(unittest.TestCase):
+    """v3.2.0 用户评价专项迭代：surrogates 容错、扫描模式/体积过滤、采样哈希提速计划、GPU 硬解与偏好设置。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name).resolve()
+        self.media = self.base / "media"
+        self.media.mkdir()
+        self.cfg = {"state_dir": str(self.base / "state"),
+                    "roots": [{"id": "movies", "path": str(self.media), "role": "cleanup", "exclude": []}]}
+        self.config = self.base / "config.json"
+        v.atomic_json(self.config, self.cfg)
+        self.cfg = v.read_config(self.config)
+
+    def tearDown(self):
+        v.clear_hwaccel_cache()
+        self.tmp.cleanup()
+
+    def test_surrogate_filenames_and_dirs_skipped_not_crash(self):
+        self.assertTrue(v.has_surrogates("bad\udcff.mp4"))
+        self.assertFalse(v.has_surrogates("good.mp4"))
+        self.assertEqual(v.safe_text("bad\udcff.mp4"), "bad\ufffd.mp4")
+        with self.assertRaises(v.Unsafe):
+            v.relative_path("dir/bad\udcff.mp4")
+
+        task = tasks.claim(self.cfg, "scan")
+        v.write_progress(self.cfg, {"phase": "discover", "current": "dir/\udcffbad.mp4", "done": 0, "total": 0})
+        prog = v.read_progress(self.cfg)
+        self.assertNotIn("\udcff", prog["current"])
+        self.assertIn("\ufffd", prog["current"])
+        tasks.finish(self.cfg, tasks.FAILED, error="fail \udcff end", task_id=task["id"])
+        self.assertIn("\ufffd", tasks.get(self.cfg, task["id"])["error"])
+
+        (self.media / "good_sub").mkdir()
+        (self.media / "ok.mp4").write_bytes(b"ok" * 80)
+
+        def fake_walk(top, followlinks=False, onerror=None):
+            yield str(self.media), ["bad\udcffdir", "good_sub"], ["bad\udcff.mp4", "ok.mp4"]
+            yield str(self.media / "good_sub"), [], []
+
+        class _FakeEntry:
+            def __init__(self, name):
+                self.name = name
+            def is_symlink(self):
+                return False
+            def is_dir(self):
+                return True
+
+        real_iterdir = Path.iterdir
+        def fake_iterdir(p):
+            entries = list(real_iterdir(p))
+            if p == self.media:
+                entries.append(_FakeEntry("bad\udcffdir"))
+            return entries
+
+        with patch.object(v.os, "walk", fake_walk), \
+             patch.object(v, "probe_media", lambda c, p: {"duration": 100.0, "width": 640, "height": 360, "codec": "h264", "fps": "24/1", "bitrate": "1000", "tracks": []}), \
+             patch.object(v, "visual_fingerprint", lambda c, p, d: [0] * len(v.FRAME_POSITIONS)), \
+             patch.object(v, "thumbnail", lambda c, p, pos, n: n):
+            summary = v.inventory(self.cfg)
+        self.assertEqual(summary["files"], 1)
+        self.assertGreaterEqual(summary["scan_warnings"], 2)
+        self.assertTrue(any("非 UTF-8" in w for w in summary["scan_warning_samples"]))
+
+        with patch.object(Path, "iterdir", fake_iterdir):
+            dirs = v.browse_dirs(self.cfg, "movies")
+        self.assertEqual([d["name"] for d in dirs], ["good_sub"])
+
+    def test_scan_modes_exact_deep_and_min_size(self):
+        # 1) 极速模式：完全跳过 ffprobe/抽帧/缩略图，仅做字节一致查重并支持生成清理计划
+        (self.media / "a1.mp4").write_bytes(b"EXACT" * 40)
+        (self.media / "a2.mp4").write_bytes(b"EXACT" * 40)
+        (self.media / "other.mp4").write_bytes(b"OTHER" * 50)
+        with patch.object(v, "probe_media", side_effect=AssertionError("exact 不得调用 ffprobe")), \
+             patch.object(v, "visual_fingerprint", side_effect=AssertionError("exact 不得调用抽帧")), \
+             patch.object(v, "thumbnail", side_effect=AssertionError("exact 不得调用缩略图")):
+            scan_ex = v.inventory(dict(self.cfg, scan_mode="exact"))
+        self.assertEqual(scan_ex["scan_mode"], "exact")
+        self.assertEqual(scan_ex["exact_groups"], 1)
+        self.assertEqual(scan_ex["visual_groups"], 0)
+        self.assertEqual(scan_ex["candidates"], 1)
+        with v.state(self.cfg, exclusive=False) as db:
+            recs = v.load_scan(db, self.cfg, scan_ex["scan_id"])
+            self.assertEqual(recs["movies:a1.mp4"]["meta"], {"skipped": True})
+            opts = v.load_scan_options(db, scan_ex["scan_id"])
+            self.assertEqual(opts, {"mode": "exact", "min_size_mb": 0})
+        plan_ex = v.plan(self.cfg, scan_ex["scan_id"], [{"root": "movies", "rel": "a2.mp4"}])
+        self.assertEqual(plan_ex["delete_files"], 1)
+
+        # 2) min_size_mb=10 过滤小文件，保留 >=10MB 稀疏大文件
+        for name in ("big1.mp4", "big2.mp4"):
+            p = self.media / name
+            with p.open("wb") as f:
+                f.write(b"BIGHEADER")
+                f.truncate(11 * 1024 * 1024)
+        scan_min = v.inventory(dict(self.cfg, scan_mode="exact", min_size_mb=10))
+        self.assertEqual(scan_min["files"], 2)
+        self.assertEqual(scan_min["filtered_small"], 3)
+        self.assertEqual(scan_min["exact_groups"], 1)
+
+        # 3) deep 模式放宽时长与 pHash 距离阈值，且计划阶段沿用同一扫描口径
+        deep_dir = self.base / "deep_media"
+        deep_dir.mkdir()
+        (deep_dir / "d1.mp4").write_bytes(b"D1" * 100)
+        (deep_dir / "d2.mp4").write_bytes(b"D2" * 110)
+        dcfg = {"state_dir": str(self.base / "state_deep"),
+                "roots": [{"id": "d", "path": str(deep_dir), "role": "cleanup", "exclude": []}]}
+        v.atomic_json(self.base / "deep.json", dcfg)
+        dcfg = v.read_config(self.base / "deep.json")
+        durations = {"d1.mp4": 100.0, "d2.mp4": 110.0}  # 差 10s > standard 5s, <= deep 15s
+        vhashes = {"d1.mp4": [0] * 5, "d2.mp4": [(1 << 12) - 1] * 5}  # 距离 12 > 10, <= 14
+        with patch.object(v, "probe_media", lambda c, p: {"duration": durations[p.name], "width": 640, "height": 360, "codec": "h264", "fps": "24/1", "bitrate": "1000", "tracks": []}), \
+             patch.object(v, "visual_fingerprint", lambda c, p, dur: vhashes[p.name]), \
+             patch.object(v, "thumbnail", lambda c, p, pos, n: n):
+            self.assertEqual(v.inventory(dict(dcfg, scan_mode="standard"))["visual_groups"], 0)
+            scan_deep = v.inventory(dict(dcfg, scan_mode="deep"))
+            self.assertEqual(scan_deep["visual_groups"], 1)
+            plan_deep = v.plan(dcfg, scan_deep["scan_id"], [{"root": "d", "rel": "d2.mp4"}])
+            self.assertEqual(plan_deep["delete_files"], 1)
+
+    def test_large_visual_plan_uses_sample_sha_and_no_ffmpeg(self):
+        (self.media / "va.mp4").write_bytes(b"A" * 256)
+        (self.media / "vb.mp4").write_bytes(b"B" * 280)
+        (self.media / "ea.mp4").write_bytes(b"E" * 256)
+        (self.media / "eb.mp4").write_bytes(b"E" * 256)
+        durs = {"va.mp4": 100.0, "vb.mp4": 100.0, "ea.mp4": 300.0, "eb.mp4": 300.0}
+        with patch.object(v, "SAMPLE_HASH_THRESHOLD", 64), \
+             patch.object(v, "SAMPLE_CHUNK_BYTES", 16), \
+             patch.object(v, "probe_media", lambda c, p: {"duration": durs[p.name], "width": 640, "height": 360, "codec": "h264", "fps": "24/1", "bitrate": "1000", "tracks": []}), \
+             patch.object(v, "visual_fingerprint", lambda c, p, d: [0] * len(v.FRAME_POSITIONS)), \
+             patch.object(v, "thumbnail", lambda c, p, pos, n: n):
+            scan = v.inventory(self.cfg)
+            self.assertEqual(scan["visual_groups"], 1)
+            self.assertEqual(scan["exact_groups"], 1)
+
+        with patch.object(v, "SAMPLE_HASH_THRESHOLD", 64), \
+             patch.object(v, "SAMPLE_CHUNK_BYTES", 16), \
+             patch.object(v, "probe_media", side_effect=AssertionError("plan 不得重调 ffprobe")), \
+             patch.object(v, "visual_fingerprint", side_effect=AssertionError("plan 不得重调抽帧")), \
+             patch.object(v, "thumbnail", side_effect=AssertionError("plan 不得重调缩略图")), \
+             patch.object(v, "fingerprint", side_effect=AssertionError("大体积 visual 不应全量重读 SHA")):
+            plan_vis = v.plan(self.cfg, scan["scan_id"], [{"root": "movies", "rel": "vb.mp4"}])
+            dry_vis = v.apply(self.cfg, plan_vis["plan_id"])
+            self.assertEqual(dry_vis["remaining_files"], 1)
+            doc = json.loads(Path(plan_vis["plan"]).read_text(encoding="utf-8"))
+            del_item = doc["groups"][0]["delete"][0]
+            self.assertIsNone(del_item["sha256"])
+            self.assertTrue(del_item.get("sample_sha256"))
+
+        # 文件内容篡改 → apply 预检拒绝
+        (self.media / "vb.mp4").write_bytes(b"Z" * 280)
+        with patch.object(v, "SAMPLE_HASH_THRESHOLD", 64), \
+             patch.object(v, "SAMPLE_CHUNK_BYTES", 16), \
+             self.assertRaises(v.Unsafe):
+            v.apply(self.cfg, plan_vis["plan_id"])
+
+        # exact 组仍严格使用全量 sha256
+        plan_ex = v.plan(self.cfg, scan["scan_id"], [{"root": "movies", "rel": "eb.mp4"}])
+        doc_ex = json.loads(Path(plan_ex["plan"]).read_text(encoding="utf-8"))
+        self.assertTrue(doc_ex["groups"][0]["delete"][0].get("sha256"))
+
+    def test_hwaccel_args_and_cpu_fallback(self):
+        (self.media / "v.mp4").write_bytes(b"video" * 20)
+        calls = []
+
+        def fake_run(args, timeout=120):
+            calls.append(list(args))
+            if args[0] == "/sys/ffmpeg":
+                raise v.Unsafe("vaapi decode unsupported")
+            return b"\xff\xd8cpu-ok" if "-vf" in args and "mjpeg" in args else b"\x00" * 1024
+
+        with patch.object(v, "resolve_tools", return_value=("/cpu/ffmpeg", "/cpu/ffprobe")), \
+             patch.object(v, "select_hwaccel", return_value={"backend": "vaapi", "ffmpeg": "/sys/ffmpeg", "device": "/dev/dri/renderD128"}), \
+             patch.object(v, "run_tool", side_effect=fake_run):
+            gray = v.frame_gray(self.cfg, self.media / "v.mp4", 1.0)
+            thumb = v.thumbnail(self.cfg, self.media / "v.mp4", 1.0, "out.jpg")
+        self.assertEqual(len(gray), 1024)
+        self.assertEqual(thumb, "out.jpg")
+        self.assertEqual(len(calls), 4)  # 两次 GPU 尝试 + 两次自动 CPU 回退
+        self.assertEqual(calls[0][:6], ["/sys/ffmpeg", "-v", "error", "-nostdin", "-hwaccel", "vaapi"])
+        self.assertEqual(calls[1][0], "/cpu/ffmpeg")
+        self.assertLess(calls[1].index("-threads"), calls[1].index("-i"))
+
+        # detect_hwaccel 探测行为测试（mock /dev/dri 与 subprocess）
+        v.clear_hwaccel_cache()
+        real_exists, real_is_dir, real_is_file = Path.exists, Path.is_dir, Path.is_file
+        with patch.object(Path, "is_dir", lambda p: True if str(p) == "/dev/dri" else real_is_dir(p)), \
+             patch.object(Path, "glob", lambda p, pat: [Path("/dev/dri/renderD128")] if str(p) == "/dev/dri" else []), \
+             patch.object(Path, "is_file", lambda p: True if str(p) == "/usr/trim/lib/mediasrv/ffmpeg" else real_is_file(p)), \
+             patch.object(v.os, "access", side_effect=lambda p, m: str(p) in ("/dev/dri/renderD128", "/usr/trim/lib/mediasrv/ffmpeg")), \
+             patch.object(v.subprocess, "run", side_effect=[
+                 type("P", (), {"returncode": 0, "stdout": "Hardware acceleration methods:\nvaapi\n", "stderr": ""})(),
+                 type("P", (), {"returncode": 0, "stdout": b"", "stderr": b""})(),
+             ]):
+            info = v.detect_hwaccel(self.cfg, force=True)
+        self.assertEqual(info["available"], [{"backend": "vaapi", "ffmpeg": "/usr/trim/lib/mediasrv/ffmpeg", "device": "/dev/dri/renderD128"}])
+
+    def test_preferences_persistence_and_validation(self):
+        self.assertEqual(v.read_preferences(self.cfg), v.DEFAULT_PREFERENCES)
+        saved = v.save_preferences(self.cfg, {"scan_mode": "deep", "min_size_mb": 100, "hwaccel": "vaapi", "perf_profile": "balanced"})
+        self.assertEqual(saved["scan_mode"], "deep")
+        self.assertEqual(v.read_preferences(self.cfg)["min_size_mb"], 100)
+        self.assertTrue(v.preferences_path(self.cfg).is_file())
+        for bad in ({"scan_mode": "invalid"}, {"min_size_mb": 77}, {"hwaccel": "metal"}, {"perf_profile": "turbo"}, {"unknown": 1}):
+            with self.subTest(bad=bad), self.assertRaises(v.Unsafe):
+                v.save_preferences(self.cfg, bad)
 
 
 if __name__ == "__main__":

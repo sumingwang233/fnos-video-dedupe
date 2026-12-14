@@ -301,3 +301,27 @@
 - 移除过时的 AI 工具忽略文件（`.code-review-graphignore`、`.zcodeignore`）与未采用的图标提案（`assets/icon/same-frame-concept-01.png`、`assets/icon/README.md`），并清理 `.gitignore` 中的旧 Docker/工具规则、补充 `.DS_Store` 与 `.tmp-*/` 忽略项。
 - 将过程与历史文档收拢至 `docs/`：`Log.md` → `docs/Log.md`、`VALIDATION.md` → `docs/VALIDATION.md`、`docs/Review_26.10.12.md` → `docs/archive/Review_26.10.12.md`，同步更新 `build_fpk.py`、`videodedupe.py`、`README.md`、`README.en.md` 与 `AGENTS.md` 中的路径引用。
 - 升级 `build_fpk.py` 默认打包工具为 `fnpack 1.3.4`，支持 `--key` / `--cert` / `--nosign` 参数，并在签名构建下跳过 `normalize_package()`，避免修改已签名 `app.tgz` 与 `manifest` 破坏 `META-INF` 校验。
+
+## 2026-12-06 · v3.1.0 全链路代码审查优化与打包
+
+- **安全门禁与跨平台测试（P0）**：`videodedupe.apply` 与 `_apply` 真实删除门禁由 `os.name != "posix"` 收紧为 `sys.platform != "linux"`，杜绝 macOS 开发机误触发永久删除；`anchored()` 在无 `os.O_PATH` 的 POSIX 宿主（macOS）回退 `os.O_SEARCH | os.O_DIRECTORY | os.O_NOFOLLOW`；测试套件统一解析 `TemporaryDirectory` 真实路径并区分 Linux 专属删除用例。
+- **引擎性能、外挂字幕与共享目录明细（P1/P2）**：`external_subtitles` 与 `suggest_members` 支持 `.chs.srt` / `.zh-CN.ass` 等多语种后缀与相对标签比对；`fingerprint` 与 `plan` 进度落盘改为 `0.4s` 节流（首末项强制落盘）并缓存 `tasks._db` 初始化状态；新增 `export_apply_report` 将清理结果同步导出至 `export_dir`；新增 `prune_old_scans`（保留最近 15 次与计划/活跃关联扫描）及 `cleanup_orphan_cache`。
+- **Web 状态机与前端交互（P1/P2）**：`post_apply` 在 `tasks.claim` 前先做 `validate_apply_preconditions` 校验，消除无效请求误报高危 `VERIFY`；`get_review` 为折叠大组输出第 13+ 成员隐藏复选框并与 `app.js`/`review.js` 协同防丢选；视觉距离改取组内最小距离避免 `StopIteration` 500；`do_GET`/`do_POST` 捕获 `sqlite3.Error`；补全 `interrupted`/`plan_error`/`apply_error` 主页卡片与状态胶囊呈现；`review.js` 拦截顶部筛选提交先存草稿；首页 `startScopedScan` 清理旧动态隐藏域；`_POST_FORM_RE` 兼容引号与大小写；比较页增加「一键生成本组全部预览画面」并记忆当前帧 Tab；`app.css` `.tile.sel` 改为红色警示样式；设置页新增无用缩略图/预览清理按钮。
+- **生命周期、构建与 manifest（P3）**：`fpk/cmd/install_callback` 与 `config_callback` 补齐 `-X utf8`；`fpk/cmd/main` 增加 `/proc/$PID/cmdline` 校验防 PID 复用及 `webui.log` 超 10MB 轮转；`build_fpk.py` 使用 `.part` 原子下载并纳入 `docs/BACKLOG.md` 与 `docs/releases/*.md`；`.github/workflows/checks.yml` 纳入 `tasks.py` 与 `macos-latest`；`fpk/manifest` 升至 `3.1.0` 并在 `desc` 补充新增功能、性能优化与 bug 修复简介。
+
+## 2026-12-10 · v3.1.0 → v3.2.0（飞牛应用中心用户评价专项迭代）
+
+针对应用中心 `v3.0.8` 收到的 4 条用户评价症状进行根因排查与专项迭代：
+
+- **非 UTF-8 文件名扫描崩溃（评价「报错」：`'utf-8' codec can't encode characters ... surrogates not allowed`）**：
+  - 根因：Linux 下非 UTF-8 编码文件名由 Python `surrogateescape` 解码为孤立代理字符，写入 `progress.json`、SQLite `tasks`、HTML 或响应时触发 `UnicodeEncodeError`。
+  - 修复：新增 `has_surrogates` / `safe_text` / `_sanitize_json`，`relative_path` 拒绝代理字符越界，`_inventory` 与 `browse_dirs` 安全跳过含孤立代理字符的目录与文件并记入友好警告，`external_subtitles`、`write_progress`、`tasks.py`（`_finish`/`reflect`）与 `webui.py` 输出编码全链路容错。
+- **清理计划生成耗时过久（评价「joyee」：选出重复电影后计划耗时半天）**：
+  - 根因：`plan()` 对所涉分组全部成员（含保留文件与大体积视觉相似文件）强制全量重读算 SHA-256 经 `fingerprint_cached` 触发额外介质校验，且逐成员重复 `iterdir()` 检查外挂字幕。
+  - 修复：新增纯哈希核对通道 `verify_hash_cached`（绝不触发 `ffprobe`/`ffmpeg`）与 4 区域 4 MB 采样哈希 `sample_fingerprint`；完全重复与 `<= 16MB` 小文件保持全量 SHA-256，大体积视觉相似组计划复核及预检改用采样哈希（`_apply` 真实删除前按 `sha256` / `sample_sha256` 分别完成锁定后复核）；`external_subtitles` 共享目录缓存 `dir_cache`；`scans` 表新增 `options` 列，确保 `deep` 模式扫描出的视觉组在 `plan`/`post_plan`/`export_audit` 共用同一放宽阈值。
+- **FFmpeg CPU 过载宕机与 GPU 硬件加速（评价「大王大王」「橘子996」：纯 CPU 跑且宕机、希望 GPU 加速）**：
+  - 根因：`frame_gray` 与 `thumbnail` 将 `"-threads", "1"` 错置于输出 `"-"` 之后导致解码器未限线程；静态 `ffmpeg` 无硬解驱动且 `fpk/config/privilege` 未加入 `video`/`render` 组。
+  - 修复：修正 `"-threads"` 置于 `"-i"` 之前并补充 `"-filter_threads", "1"`，Linux 下叠加 `nice` 与 `ionice -c 2 -n 7`，`eco` 模式下对无 GPU 软解增加文件间让出；新增 `detect_hwaccel` / `select_hwaccel` 自动探测 `/usr/trim/lib/mediasrv/ffmpeg` 等系统 ffmpeg 与 VAAPI / CUDA / QSV 硬件设备并在不支持或解码异常时自动回退 CPU；`fpk/config/privilege` 增加 `"join-groups": ["video", "render"]`；设置页新增「解码加速与性能」面板（`POST /preferences` 持久化至 `state_dir/preferences.json`）。
+- **多种扫描模式与体积过滤（评价「橘子996」：扫描只有一种方式）**：
+  - 新增 `standard`（标准查重）、`exact`（极速纯字节查重，跳过 `ffprobe`/抽帧/视觉比对）、`deep`（深度画面相似，放宽 pHash 阈值至 14 与时长窗口至 `max(15s, 5%)`）及最小文件大小过滤；概览页提供交互选择并持久化上次偏好，历史扫描记录标注扫描模式；顺带修复 `_plan_listing_html` 根目录文件在计划确认页重复显示文件名两遍的 UI 问题。
+- 补充 `fpk/manifest` 的 `changelog=` 为结构化 `3.0.8 → 3.2.0` 更新说明（涵盖新增功能、性能优化与修复改进），便于飞牛应用中心版本更新页清晰展示。

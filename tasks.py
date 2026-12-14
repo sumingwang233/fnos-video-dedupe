@@ -25,6 +25,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import threading
 import time
 import uuid
 
@@ -70,18 +71,41 @@ def _now():
     return time.time()
 
 
+def _safe_str(value):
+    if value is None:
+        return None
+    s = value if isinstance(value, str) else str(value)
+    if not any(0xD800 <= ord(c) <= 0xDFFF for c in s):
+        return s
+    return s.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+
+
+_INIT_LOCK = threading.Lock()
+_INIT_DBS = set()
+
+
 def _db_path(cfg):
     return Path(cfg["state_dir"]) / "inventory.sqlite3"
 
 
 @contextlib.contextmanager
 def _db(cfg):
-    db = sqlite3.connect(_db_path(cfg), timeout=10)
+    path = _db_path(cfg)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(path, timeout=10)
     try:
         db.row_factory = sqlite3.Row
-        db.execute("PRAGMA journal_mode=WAL")
-        db.execute(_SCHEMA)
-        db.commit()
+        st = path.stat() if path.exists() else None
+        token = (str(path), st.st_ino) if st and st.st_size > 0 else None
+        with _INIT_LOCK:
+            need_init = token is None or token not in _INIT_DBS
+        if need_init:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute(_SCHEMA)
+            db.commit()
+            st = path.stat()
+            with _INIT_LOCK:
+                _INIT_DBS.add((str(path), st.st_ino))
         yield db
     finally:
         db.close()
@@ -194,12 +218,12 @@ def claim(cfg, ttype, scan_id="", plan_id=""):
 
 
 def _finish(db, task_id, status, result=None, error=None):
+    res_json = _safe_str(json.dumps(result, ensure_ascii=False, default=str)) if result is not None else None
+    err_str = _safe_str((error or "")[:500]) or None
     return db.execute(
         "UPDATE tasks SET status=?, result=?, error=?, finished_ts=?, updated_ts=? "
         "WHERE id=? AND status IN ('running','stopping')",
-        (status,
-         json.dumps(result, ensure_ascii=False, default=str) if result is not None else None,
-         (error or "")[:500] or None, _now(), _now(), task_id)).rowcount
+        (status, res_json, err_str, _now(), _now(), task_id)).rowcount
 
 
 def finish(cfg, status, result=None, error=None, task_id=None):
@@ -227,11 +251,12 @@ def reflect(cfg, data):
     sets, args = [], []
     for column, k in (("phase", "phase"), ("done", "done"), ("total", "total"), ("current", "current")):
         if k in data:
+            val = data[k]
             sets.append(f"{column}=?")
-            args.append(data[k])
+            args.append(_safe_str(val) if isinstance(val, str) else val)
     if data.get("scan_id"):
         sets.append("scan_id=?")
-        args.append(data["scan_id"])
+        args.append(_safe_str(data["scan_id"]))
     if not sets:
         return
     sets.append("updated_ts=?")

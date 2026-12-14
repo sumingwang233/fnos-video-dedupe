@@ -15,7 +15,7 @@
 | 核心引擎 | Python 3.12 **标准库**（sqlite3/json/http 等） | 除 numpy（DCT）外零第三方 import |
 | 视觉指纹 | ffmpeg/ffprobe（包内 `app/bin/` 静态二进制，GPL）+ numpy（包内 `app/site-packages/`，解包 wheel）DCT-II 64bit pHash | 单路串行、`-threads 1`、nice 降优先级；**安装期无 pip/venv/网络** |
 | Web UI | stdlib http.server，AF_UNIX `app.sock`（统一网关），无前端框架 | Windows 开发用 `--tcp` 回退 |
-| 打包 | 官方 fnpack 1.2.3（.tools/fnpack.exe） | manifest `platform=x86`（bin/ 与 site-packages 为 linux-x64 二进制）；构建期缓存于 .tools/ |
+| 打包 | 官方 fnpack 1.3.4（`.tools/fnpack`） | manifest `platform=x86`（bin/ 与 site-packages 为 linux-x64 二进制）；构建期缓存于 .tools/ |
 | 测试 | unittest（无 pytest） | Windows + WSL Ubuntu 双平台全绿才可提交 |
 
 ## 架构地图：按功能改对应模块，别的不碰
@@ -58,7 +58,7 @@ py -3.12 -X utf8 build_fpk.py
 4. **原子暂存**：Linux 删除先 rename 到同目录 `.vd-delete-<rand>.<ext>` 并复核 inode/哈希，再 unlink；中断后人工恢复，绝不自动清理暂存物。
 5. **journal 先行**：每步删除前写 journal；已删除项幂等跳过；原路径新文件不受旧计划影响。
 6. **越界即拒**：符号链接路径、`..`、非授权根、非视频扩展名、扫描后变更的文件一律拒绝。
-7. **只删 Linux**：Windows 开发机永不执行真实删除。
+7. **只删 Linux**：Windows/macOS 开发机永不执行真实删除（`sys.platform == "linux"`）。
 8. 审计导出只进 export_dir（共享目录）；缩略图与数据库只在 state_dir（应用私有）。
 
 ## fnOS 事实速查（踩过的坑）

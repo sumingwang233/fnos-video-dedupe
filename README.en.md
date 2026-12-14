@@ -8,18 +8,18 @@ Scans authorized folders on your NAS for videos that are **byte-identical** (SHA
 
 ## Download
 
-Current release: **v3.0.8** (2026-11-06). Requires fnOS **1.1.3100 or newer** (unified gateway) on **x86** hardware; the UI is Simplified Chinese and admin-only. Every dependency ships inside the package — no Internet access needed to install or run.
+Current release: **v3.1.0** (2026-12-06). Requires fnOS **1.1.3100 or newer** (unified gateway) on **x86** hardware; the UI is Simplified Chinese and admin-only. Every dependency ships inside the package — no Internet access needed to install or run.
 
 | File | For whom |
 |---|---|
-| `video-dedupe-3.0.8.fpk` (~75 MB) | fnOS users: side-load the fpk in the App Center. |
-| `video-dedupe-3.0.8-source.tar.gz` | Developers who want to read or build the source. |
+| `video-dedupe-3.1.0.fpk` (~75 MB) | fnOS users: side-load the fpk in the App Center. |
+| `video-dedupe-3.1.0-source.tar.gz` | Developers who want to read or build the source. |
 | `SHA256SUMS.txt` | SHA-256 checksums for the files above. |
 
 Get them from [Releases](https://github.com/sumingwang233/fnos-video-dedupe/releases). Verify before installing:
 
 ```sh
-sha256sum video-dedupe-3.0.8.fpk   # compare against SHA256SUMS.txt
+sha256sum video-dedupe-3.1.0.fpk   # compare against SHA256SUMS.txt
 ```
 
 ## Screenshots
@@ -83,6 +83,8 @@ Common containers and codecs are decoded by the bundled ffmpeg (mp4 / mkv / mov 
 
 ### Current version
 
+**v3.1.0 (2026-12-06)**: full-stack audit optimizations — enforce `sys.platform == "linux"` for permanent deletion and fix macOS test/dev compatibility (`O_SEARCH` fallback & resolved temp dirs); detect multi-language sidecar subtitles (`.chs.srt`, `.zh-CN.ass`); preserve hidden members (>12) in large-group drafts, guard against `StopIteration` in visual distance calculation, and validate plan existence before claiming `apply` tasks; throttle progress `fsync`/SQLite updates, sync deletion reports to `export_dir`, prune old scans, add orphan cache cleanup & log rotation; switch selected cleanup tiles to red warning styling and add one-click batch preview generation on compare view.
+
 **v3.0.2 (2026-10-14)**: real-hardware acceptance fixes — the overview cards show preliminary exact-duplicate candidates and their combined size live during a scan (statistics over the identified portion, may adjust on completion), and the review page offers a live read-only preview of exact-duplicate groups found so far instead of waiting; the scan scope picker lets you check an authorized folder itself (no more ticking every subfolder); adding a new authorized folder no longer invalidates review history from earlier scans (only removing or replacing a scanned folder does). Same-round safety hardening: real cleanup is sealed at the engine as the single gate (the CLI and internal callers are rejected too; dry-runs unaffected); difference confirmations invalidate on any selection change (confirmation snapshots); draft saving is a serial queue with plan generation bound to the draft revision; plan status takes the task row as the single source of truth with exceptions after claiming always recorded as failure; uncertain deletion outcomes are conservatively marked for manual verification and never auto-retried; the comparison page separates difference display from confirmation requirements and preview-frame generation becomes an explicit operation.
 
 **v3.0.0 (2026-10-13)**: user flow reworked per the 2026-10-12 review — scan scope bound to its authorized folder (no accidental sweeps of same-named folders), admin authentication unified across all pages and thumbnails (plus CSRF and forged-header immunity in TCP dev mode), task state persisted (survives restarts; interruptions marked honestly), review page paginated and filterable with a server-side draft, no pre-selected cleanup items (identical groups offer a reasoned batch suggestion instead), five-frame side-by-side comparison with parameter-difference highlighting for similar groups, a confirmation page that lists every keep/clean decision, and manual report export; **the execution entry (permanent deletion, per-file hash verification at run time) is enabled from v3.0.6 per the 2026-10-23 decision**. The previous release v0.2.27 realigned the UI with Strata. See [Releases](https://github.com/sumingwang233/fnos-video-dedupe/releases) for all versions and [docs/Log.md](docs/Log.md) for the per-version changelog.
@@ -93,7 +95,7 @@ Developed on Windows + WSL Ubuntu; mostly Python 3.12 standard library (numpy is
 
 ```sh
 py -3.12 -X utf8 -m unittest discover -s tests -v        # tests (Windows)
-py -3.12 -X utf8 build_fpk.py                            # build the fpk (fnpack 1.2.3)
+py -3.12 -X utf8 build_fpk.py                            # build the fpk (fnpack 1.3.4)
 VD_ALLOW_NO_ADMIN=1 py -3.12 -X utf8 webui.py --config config.local.json --tcp 18099  # local UI smoke test
 ```
 

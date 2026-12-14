@@ -14,11 +14,11 @@ if [ ! -x "$APP_DIR/bin/ffmpeg" ] || [ ! -x "$APP_DIR/bin/ffprobe" ]; then
   echo '应用包缺少内置 ffmpeg/ffprobe（bin/ 目录），请使用官方发布完整安装包。' > "$LOG"
   exit 1
 fi
-if ! "$PY" -c "import sys; sys.path.insert(0, '$APP_DIR/site-packages'); import numpy" >>"$PKG_LOG" 2>&1; then
+if ! "$PY" -X utf8 -c "import sys; sys.path.insert(0, '$APP_DIR/site-packages'); import numpy" >>"$PKG_LOG" 2>&1; then
   echo '内置 numpy 自检失败；详见应用数据目录 install.log，请重新安装完整安装包。' > "$LOG"
   exit 1
 fi
-if ! "$PY" "$APP_DIR/videodedupe.py" fpk-setup >>"$PKG_LOG" 2>&1; then
+if ! "$PY" -X utf8 "$APP_DIR/videodedupe.py" fpk-setup >>"$PKG_LOG" 2>&1; then
   echo '配置初始化失败；详见应用数据目录 install.log。' > "$LOG"
   exit 1
 fi

@@ -1,2 +1,2 @@
 #!/bin/bash
-exec /var/apps/python312/target/bin/python3 "$TRIM_APPDEST/videodedupe.py" fpk-setup
+exec /var/apps/python312/target/bin/python3 -X utf8 "$TRIM_APPDEST/videodedupe.py" fpk-setup

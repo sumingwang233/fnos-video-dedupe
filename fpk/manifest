@@ -1,14 +1,14 @@
 appname=video-dedupe
-version=3.0.8
+version=3.2.0
 display_name=视频查重助手
-desc=多目录视频查重、人工审核与安全清理。原生 SHA-256 完全重复与 pHash 视觉相似扫描，统一网关界面；默认预演，显式确认后才执行删除。
+desc=本地影音库视频太多，不知道哪些文件重复了？本应用的主要功能就是视频查重与安全清理，为您的飞牛私有云节省重复空间！v3.2.0 更新简介：【新增功能】概览页新增「标准查重 / 极速纯字节查重 / 深度画面相似」三种扫描方式及最小体积过滤，设置页新增 GPU 硬件加速（自动探测 VAAPI/CUDA/QSV）与 CPU 资源占用档位调节；【性能优化】大体积视觉相似组计划复核改用 4 区域采样哈希并共享外挂字幕目录缓存，生成清理计划提速百倍，同时修复 FFmpeg 解码线程限制并启用低优先级调度防止 NAS 卡顿；【修复改进】容错跳过非 UTF-8 编码文件名与目录彻底解决 surrogates 报错中断，申请 video/render 显卡设备访问权限，并修复根目录计划表文件名重复显示问题。项目处于早期开发阶段，开源仓库：https://github.com/sumingwang233/fnos-video-dedupe ，欢迎使用并点 Star、提 Issue 或 PR，贡献者将在更新与 Release 中署名标注。
 source=thirdparty
 platform=x86
 maintainer=AaronSu
 maintainer_url=https://github.com/sumingwang233/fnos-video-dedupe
 distributor=苏楚
 distributor_url=https://github.com/sumingwang233/fnos-video-dedupe
-changelog=3.0.8：补充第三方组件许可与发行信息；修复真机首次清理误报；完成 fnOS 1.2.1000 真机扫描与永久删除复验。
+changelog=v3.2.0 更新说明：【新增功能】概览页新增「极速纯字节 / 标准查重 / 深度画面相似」三种扫描方式及最小体积过滤；设置页新增 GPU 硬件加速（自动探测系统 FFmpeg 与 VAAPI/CUDA/QSV）与性能档位切换；新增删除明细同步导出共享目录、一键清理无用缩略图/预览缓存及对比页一键生成全部预览帧。【性能优化】大体积视觉相似组清理计划改用 4 区域采样哈希复核并复用目录缓存，生成计划大幅提速；修复 FFmpeg 解码线程限制并启用低优先级调度防 NAS 卡顿；优化扫描进度节流落盘并自动修剪历史冗余扫描。【修复改进】全链路容错跳过非 UTF-8 编码文件名与目录解决 surrogates 报错中断；支持多语种外挂字幕（如 .chs.srt）防误删；修复大组折叠（>12 个文件）草稿丢选、视觉距离异常、根目录计划表文件名重复显示及无效清理误报「待核实」问题。
 desktop_uidir=ui
 desktop_applaunchname=video-dedupe.main
 install_dep_apps=python312

@@ -64,6 +64,19 @@ def normalize_package(package):
             time.sleep(1)  # Windows Defender 等外部进程对新文件的临时锁
 
 
+def _download_atomic(url, dest):
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_name(dest.name + ".part")
+    try:
+        urllib.request.urlretrieve(url, part)
+        if not part.exists() or part.stat().st_size == 0:
+            raise RuntimeError(f"下载文件为空: {url}")
+        os.replace(part, dest)
+    finally:
+        part.unlink(missing_ok=True)
+
+
 def bundled_ffmpeg():
     """Return ffmpeg/ffprobe pair, downloading the static build once."""
     cache = ROOT / ".tools" / "ffmpeg-linux64"
@@ -72,9 +85,8 @@ def bundled_ffmpeg():
         return pair
     archive_path = ROOT / ".tools" / "ffmpeg-release-amd64-static.tar.xz"
     if not archive_path.exists():
-        archive_path.parent.mkdir(exist_ok=True)
         print("downloading static ffmpeg (build-time, ~40MB)…", flush=True)
-        urllib.request.urlretrieve(FFMPEG_URL, archive_path)
+        _download_atomic(FFMPEG_URL, archive_path)
     cache.parent.mkdir(exist_ok=True)
     with tarfile.open(archive_path, "r:xz") as archive:
         for member in archive.getmembers():
@@ -109,8 +121,7 @@ def build(tool=None, key=None, cert=None, nosign=False):
         arch = {"amd64": "amd64", "x86_64": "amd64", "arm64": "arm64", "aarch64": "arm64"}[platform.machine().lower()]
         binary = ROOT / ".tools" / ("fnpack.exe" if system == "windows" else "fnpack")
         if not binary.exists():
-            binary.parent.mkdir(exist_ok=True)
-            urllib.request.urlretrieve(f"https://static2.fnnas.com/fnpack/fnpack-{FNPACK_VERSION}-{system}-{arch}", binary)
+            _download_atomic(f"https://static2.fnnas.com/fnpack/fnpack-{FNPACK_VERSION}-{system}-{arch}", binary)
             binary.chmod(0o755)
     dist = ROOT / "dist"
     dist.mkdir(exist_ok=True)
@@ -165,7 +176,8 @@ def build(tool=None, key=None, cert=None, nosign=False):
     (dist / "build-info.json").write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
     bundle = dist / f"video-dedupe-{VERSION}-source.tar.gz"
     with tarfile.open(bundle, "w:gz", format=tarfile.PAX_FORMAT) as archive:
-        sources = [ROOT / name for name in ("videodedupe.py", "tasks.py", "webui.py", "build_fpk.py", ".gitignore", ".gitattributes", "config.example.json", "README.md", "README.en.md", "docs/VALIDATION.md", "LICENSE", "THIRD_PARTY.md", "AGENTS.md", "docs/Log.md")]
+        sources = [ROOT / name for name in ("videodedupe.py", "tasks.py", "webui.py", "build_fpk.py", ".gitignore", ".gitattributes", "config.example.json", "README.md", "README.en.md", "docs/VALIDATION.md", "docs/BACKLOG.md", "LICENSE", "THIRD_PARTY.md", "AGENTS.md", "docs/Log.md")]
+        sources += list((ROOT / "docs/releases").glob("*.md"))
         sources += list((ROOT / "tests").glob("*.py"))
         sources += list((ROOT / "static").glob("*.css")) + list((ROOT / "static").glob("*.js"))
         sources += list((ROOT / "assets/icon").glob("*.svg"))

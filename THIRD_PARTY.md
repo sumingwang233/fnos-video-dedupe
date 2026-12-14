@@ -18,5 +18,5 @@
 
 ## 平台组件
 
-- 飞牛 fnOS `python312` 官方运行时与应用框架（fnpack 1.2.3 打包）；Python Software Foundation License。
+- 飞牛 fnOS `python312` 官方运行时与应用框架（fnpack 1.3.4 打包）；Python Software Foundation License。
 - 本地构建工具 fnpack 下载自 `static2.fnnas.com`（仅存 `.tools/`，不随包分发）。

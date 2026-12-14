@@ -2230,17 +2230,19 @@ class V320OptimizationTests(unittest.TestCase):
 
         # detect_hwaccel 探测行为测试（mock /dev/dri 与 subprocess）
         v.clear_hwaccel_cache()
-        real_exists, real_is_dir, real_is_file = Path.exists, Path.is_dir, Path.is_file
-        with patch.object(Path, "is_dir", lambda p: True if str(p) == "/dev/dri" else real_is_dir(p)), \
-             patch.object(Path, "glob", lambda p, pat: [Path("/dev/dri/renderD128")] if str(p) == "/dev/dri" else []), \
-             patch.object(Path, "is_file", lambda p: True if str(p) == "/usr/trim/lib/mediasrv/ffmpeg" else real_is_file(p)), \
-             patch.object(v.os, "access", side_effect=lambda p, m: str(p) in ("/dev/dri/renderD128", "/usr/trim/lib/mediasrv/ffmpeg")), \
+        dri = Path("/dev/dri")
+        device = dri / "renderD128"
+        ffmpeg = "/usr/trim/lib/mediasrv/ffmpeg"
+        with patch.object(Path, "is_dir", lambda p: p == dri), \
+             patch.object(Path, "glob", lambda p, pat: [device] if p == dri else []), \
+             patch.object(Path, "is_file", lambda p: p == Path(ffmpeg)), \
+             patch.object(v.os, "access", side_effect=lambda p, m: Path(p) in (device, Path(ffmpeg))), \
              patch.object(v.subprocess, "run", side_effect=[
                  type("P", (), {"returncode": 0, "stdout": "Hardware acceleration methods:\nvaapi\n", "stderr": ""})(),
                  type("P", (), {"returncode": 0, "stdout": b"", "stderr": b""})(),
              ]):
             info = v.detect_hwaccel(self.cfg, force=True)
-        self.assertEqual(info["available"], [{"backend": "vaapi", "ffmpeg": "/usr/trim/lib/mediasrv/ffmpeg", "device": "/dev/dri/renderD128"}])
+        self.assertEqual(info["available"], [{"backend": "vaapi", "ffmpeg": "/usr/trim/lib/mediasrv/ffmpeg", "device": str(device)}])
 
     def test_preferences_persistence_and_validation(self):
         self.assertEqual(v.read_preferences(self.cfg), v.DEFAULT_PREFERENCES)

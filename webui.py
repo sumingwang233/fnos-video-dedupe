@@ -480,6 +480,23 @@ class Handler(BaseHTTPRequestHandler):
                 "<p><a class='btn ghost' href='javascript:history.back()'>返回上一步</a></p>")
 
     # --- overview ------------------------------------------------------------
+    @staticmethod
+    def display_progress(cfg):
+        progress = v.read_progress(cfg) or {"phase": "idle"}
+        # 兼容旧版预演结束较晚，将清理结果覆盖为待确认的情况。
+        if progress.get("phase") == "plan_ready":
+            done = tasks.completed_apply(cfg, progress.get("plan_id"))
+            if done:
+                return {"phase": "apply_done", "task": done["id"]}
+        return progress
+
+    def plan_controls(self, task):
+        if task["status"] == tasks.STOPPING:
+            return "<p>已请求停止，等待当前文件核对结束。停止后可回概览重新扫描。</p>"
+        return (f"<form method=post action='{self.px}/cancel'>"
+                f"<input type=hidden name=task value='{task['id']}'>"
+                "<button class='btn ghost'>停止生成计划</button></form>")
+
     def get_home(self, qs=None, active=""):
         cfg = self.cfg_or_none()
         if cfg is None or not cfg["roots"]:
@@ -494,7 +511,7 @@ class Handler(BaseHTTPRequestHandler):
                 "<span class='badge b-ref'>只读</span> 表示「只用来对比参考，绝不删除」</li></ul>"
                 "<p>添加完成后，回到应用中心<strong>停止本应用再启动</strong>，然后回到本页开始第一次扫描。</p></div>")
             return
-        progress = v.read_progress(cfg) or {"phase": "idle"}
+        progress = self.display_progress(cfg)
         phase = progress.get("phase", "idle")
         # §四B：运行态以任务记录为准（重启后核对已终结陈旧行，页面不再长期
         # 显示执行中）；progress.json 只提供实时数字与终态相位。
@@ -504,9 +521,9 @@ class Handler(BaseHTTPRequestHandler):
         scanning = active is not None and active["type"] == "scan"
         # 阶段链（Strata Monitor 式状态条）：done=已过、act=进行中、err=出错、默认灰=未到
         if applying:
-            chain = ("done", "done", "done", "act")
-        elif plan_running:
             chain = ("done", "done", "act", "next")
+        elif plan_running:
+            chain = ("done", "act", "next", "next")
         elif scanning:
             chain = ("act", "next", "next", "next")
         elif phase == "apply_error":
@@ -536,7 +553,14 @@ class Handler(BaseHTTPRequestHandler):
                  f"<span class='ph {chain[2]}'><i></i>确认删除</span>"
                  f"<span class='ph {chain[3]}'><i></i>清理完成</span>"
                  "</div>"]
-        if applying:
+        rescan = (f"<form method=post action='{self.px}/scan' data-scan-scope>"
+                  "<button class='btn big'>重新扫描</button></form>")
+        # 真正回收仍由 claim 在独占锁内重新检查。
+        if (scanning or plan_running) and tasks.stale(active) and tasks.lock_free(cfg):
+            parts.append("<div class=card><h3>上次任务长时间没有进展</h3>"
+                         "<p>重新扫描时会先核对任务是否仍在运行。不会执行删除。</p>"
+                         + rescan + "</div>")
+        elif applying:
             done, total = progress.get("done", 0), progress.get("total", 0)
             freed = progress.get("freed", 0)
             pct = min(100, int(done * 100 / total)) if total else 0
@@ -548,14 +572,14 @@ class Handler(BaseHTTPRequestHandler):
                          "每个文件删除前会做一次内容校验（耗时与文件大小成正比）。</p>"
                          f"<p><a class='btn ghost' href='{self.px}/apply-status?task={active['id']}'>查看详细状态</a></p></div>")
             parts.append("""<script>
-vdPoll('""" + self.px + """/apply-status',d=>{
+vdPoll('""" + self.px + """/apply-status?task=""" + active['id'] + """',d=>{
   document.getElementById('a-done').textContent=(d.done||0).toLocaleString();
   document.getElementById('a-total').textContent=(d.total||0).toLocaleString();
   const t=d.total||0,p=t?Math.min(100,Math.round((d.done||0)*100/t)):0;
   document.getElementById('a-bar').style.width=p+'%';
   document.getElementById('a-freed').textContent=((d.freed||0)/1048576).toFixed(0);
 },d=>{
-  if(d.phase!=='applying'){location.reload();return true;}
+  if(d.running===false){location.reload();return true;}
   return false;
 });
 </script>""")
@@ -570,16 +594,17 @@ vdPoll('""" + self.px + """/apply-status',d=>{
                          "<div class=bar><div id=p-bar style='width:" + str(pct) + "%'></div></div>"
                          f"<p class=hint>正在核对：<span id=p-cur>{html.escape(cur_text)}</span>。"
                          "这一步只读文件、不做任何修改；完成后可在「审阅」页继续。</p>"
-                         f"<p><a class='btn ghost' href='{self.px}/plan-status?task={active['id']}'>查看详细状态</a></p></div>")
+                         f"<p><a class='btn ghost' href='{self.px}/plan-status?task={active['id']}'>查看详细状态</a></p>"
+                         + self.plan_controls(active) + "</div>")
             parts.append("""<script>
-vdPoll('""" + self.px + """/progress',d=>{
+vdPoll('""" + self.px + """/plan-status?task=""" + active['id'] + """',d=>{
   document.getElementById('p-done').textContent=(d.done||0).toLocaleString();
   document.getElementById('p-total').textContent=(d.total||0).toLocaleString();
   const t=d.total||0,p=t?Math.min(99,Math.round((d.done||0)*100/t)):0;
   document.getElementById('p-bar').style.width=p+'%';
   document.getElementById('p-cur').textContent=d.current||'';
 },d=>{
-  if(d.phase!=='planning'){location.reload();return true;}
+  if(d.recoverable||d.running===false){location.reload();return true;}
   return false;
 });
 </script>""")
@@ -665,19 +690,29 @@ vdPoll('""" + self.px + """/progress',d=>{
                          f"<form method=post action='{self.px}/scan' data-scan-scope><button class=btn>重新尝试扫描</button></form></div>")
         elif phase == "interrupted":
             parts.append("<div class=card><h3><span class='status-dot d-warn'></span>上次任务被中断</h3>"
-                         "<p>应用重启或异常退出时任务没有执行完成；已成功计算的指纹缓存仍保留，<b>再次扫描会复用已有识别结果</b>。</p>"
+                         "<p>任务已停止，或因应用重启、异常退出而中断；已成功计算的指纹缓存仍保留，<b>再次扫描会复用已有识别结果</b>。</p>"
                          f"<p><a class='btn ghost' href='{self.px}/apply-status'>核对清理状态</a> "
                          f"<a class='btn ghost' href='{self.px}/plan-status'>核对计划状态</a></p>"
                          f"<form method=post action='{self.px}/scan' data-scan-scope><button class='btn big'>重新扫描</button></form></div>")
+        elif phase == "apply_done":
+            task_q = "?task=" + html.escape(progress["task"], quote=True) if progress.get("task") else ""
+            parts.append("<div class=card><h3>上次清理已完成</h3>"
+                         "<p>下方统计来自清理前的扫描。请重新扫描，查看剩余重复文件。</p>"
+                         f"<p><a class='btn ghost' href='{self.px}/apply-result{task_q}'>查看清理结果</a></p>"
+                         + rescan + "</div>")
+        elif phase == "plan_ready":
+            parts.append("<div class=card><h3>清理计划已生成</h3>"
+                         f"<p><a class='btn' href='{self.px}/plan-review'>查看清理清单</a></p>"
+                         + rescan + "</div>")
         elif phase == "plan_error":
             parts.append("<div class=card><h3><span class='status-dot d-err'></span>生成清理计划失败</h3>"
                          f"<p><b>{html.escape(str(progress.get('error', '')))}</b></p>"
                          f"<p><a class='btn' href='{self.px}/review'>返回审阅调整选择</a> "
-                         f"<a class='btn ghost' href='{self.px}/plan-status'>查看计划状态</a></p></div>")
+                         f"<a class='btn ghost' href='{self.px}/plan-status'>查看计划状态</a></p>" + rescan + "</div>")
         elif phase == "apply_error":
             parts.append("<div class=card><h3><span class='status-dot d-err'></span>清理执行未完成</h3>"
                          f"<p><b>{html.escape(str(progress.get('error', '')))}</b></p>"
-                         f"<p><a class='btn' href='{self.px}/apply-status'>查看删除状态与日志核对</a></p></div>")
+                         f"<p><a class='btn' href='{self.px}/apply-status'>查看删除状态与日志核对</a></p>" + rescan + "</div>")
         elif phase == "cancelled":
             # §三.2 已停止：独立结束状态——给停止位置、数量与「复用已有识别结果」
             # 的明确说法（缓存键 (path,stat)，不称精确断点续跑）。
@@ -1152,7 +1187,13 @@ document.querySelectorAll('form[data-scan-scope]').forEach(f => f.addEventListen
         except tasks.Busy as busy:
             self.busy_page(busy)
             return
-        threading.Thread(target=scan_worker, args=(cfg,), daemon=True).start()
+        try:
+            threading.Thread(target=scan_worker, args=(cfg,), daemon=True).start()
+        except Exception as e:
+            self._fail_claimed_task(cfg, task["id"], e)
+            self.note_exception(e)
+            self.page(self.error_body("无法启动后台任务", str(e)), status=500, active="home")
+            return
         # §四B：POST 成功一律 303 → 带任务 ID 的 GET 页（概览即扫描进度页），
         # 响应体不含脚本，刷新/回退不会重提 POST。
         self.redirect("/?task=" + task["id"])
@@ -1165,6 +1206,12 @@ document.querySelectorAll('form[data-scan-scope]').forEach(f => f.addEventListen
         if task_id and (not active or active["id"] != task_id):
             self.page(self.error_body("没有匹配的运行中任务",
                                       "要停止的任务不存在或已经结束；请刷新页面后从当前任务卡操作。"), status=400, active="home")
+            return
+        if active and active["type"] == "plan" and task_id:
+            if active["status"] != tasks.STOPPING and not tasks.request_stop(cfg, task_id):
+                self.page(self.error_body("无法停止计划", "请刷新后核对当前任务。"), status=409)
+                return
+            self.redirect("/?task=" + task_id)
             return
         if active and active["type"] != "scan":
             self.page(self.error_body("该任务不支持在线停止",
@@ -1566,7 +1613,7 @@ document.querySelectorAll('form[data-scan-scope]').forEach(f => f.addEventListen
 
     def get_progress(self):
         try:
-            self.json_out(v.read_progress(self.cfg()) or {"phase": "idle"})
+            self.json_out(self.display_progress(self.cfg()))
         except v.Unsafe:
             self.json_out({"phase": "idle"})
 
@@ -2169,7 +2216,7 @@ document.querySelectorAll('form[data-scan-scope]').forEach(f => f.addEventListen
                       f"<a class=btn href='{self.px}/plan-status?task={task['id']}'>查看进度</a></p>", status=503, active="home")
             return
         if task and task["status"] == tasks.INTERRUPTED:
-            self.page("<h1>上次计划生成被中断</h1><p>应用重启时计划没有生成完成，需要回到审阅页重新勾选并生成"
+            self.page("<h1>上次计划生成被中断</h1><p>计划已停止或中断，需要回到审阅页重新勾选并生成"
                       "（扫描结果和指纹缓存不受影响）。</p>"
                       f"<p><a class='btn big' href='{self.px}/review'>返回审阅重新生成</a> "
                       f"<a class='btn ghost' href='{self.px}/'>返回概览</a></p>", status=503, active="review")
@@ -2218,6 +2265,12 @@ document.querySelectorAll('form[data-scan-scope]').forEach(f => f.addEventListen
             skipped = persisted.get("skipped") or {}
             preview = None  # 旧版 progress 恢复：预演明细不在本进程，不重放
             scan_id = ""
+        done = tasks.completed_apply(cfg, plan_id)
+        if done:
+            self.page("<h1>此计划已执行完成</h1>"
+                      f"<p><a class=btn href='{self.px}/apply-result?task={done['id']}'>查看清理结果</a> "
+                      f"<a class='btn ghost' href='{self.px}/'>返回概览重新扫描</a></p>", active="home")
+            return
         mb = logical_bytes / 2**20
         # 真机验收 26.10.14：用户自行删改媒体库后未纳入计划的文件/组如实列出
         # （生成计划按单文件降级，不再整轮报错）
@@ -2274,11 +2327,16 @@ document.querySelectorAll('form[data-scan-scope]').forEach(f => f.addEventListen
             return
         result = self.task_result(task) if task and task["status"] == tasks.SUCCESS else None
         view = plan_status_view(task, result)
+        # 轮询只探测，重扫提交时由 claim 在锁内再次核实。
+        view["recoverable"] = view["running"] and tasks.stale(task) and tasks.lock_free(self.cfg())
         # 给前端轮询的是 JSON；人用浏览器直接打开时显示状态页
         if "application/json" not in self.headers.get("Accept", ""):
             # §四B：轮询与完成后的前进都绑定同一任务 ID，不再回落「最近一条」
             task_q = "?task=" + task["id"] if task else ""
-            if view["running"]:
+            if view["recoverable"]:
+                status_html = ("<div class=card><h3>上次任务长时间没有进展</h3>"
+                               "<p>可返回概览重新扫描。提交时会再次核对任务状态，不会自动删除文件。</p></div>")
+            elif view["running"]:
                 done, total = view["done"], view["total"]
                 cur_text = (task or {}).get("current") or ""
                 init_pct = min(99, int(done * 100 / total)) if total else 0
@@ -2287,7 +2345,8 @@ document.querySelectorAll('form[data-scan-scope]').forEach(f => f.addEventListen
                                f"<div class=bar><div id=pl-bar style='width:{init_pct}%'></div></div>"
                                f"<p class=hint>已核对 <span id=pl-done>{done}</span> / <span id=pl-total>{total}</span> 个文件"
                                f"（当前：<span id=pl-cur>{html.escape(cur_text)}</span>）。"
-                               "完成后本页自动跳到确认页。</p></div>"
+                               "完成后本页自动跳到确认页。</p>"
+                               + self.plan_controls(task) + "</div>" +
                                """<script>
 vdPoll('""" + self.px + """/plan-status""" + task_q + """',st=>{
   const done=st.done||0,total=st.total||0;
@@ -2296,7 +2355,7 @@ vdPoll('""" + self.px + """/plan-status""" + task_q + """',st=>{
   document.getElementById('pl-bar').style.width=(total?Math.min(99,Math.round(done*100/total)):0)+'%';
   const cur=document.getElementById('pl-cur');if(cur)cur.textContent=st.current||'';
 },st=>{
-  if(st.error){location.reload();return true;}
+  if(st.recoverable||st.error){location.reload();return true;}
   if(!st.running){
     if(st.plan_id){location.href='""" + self.px + """/plan-review""" + task_q + """';}else{location.reload();}
     return true;
@@ -2306,12 +2365,15 @@ vdPoll('""" + self.px + """/plan-status""" + task_q + """',st=>{
 </script>""")
             elif view["status"] == tasks.INTERRUPTED:
                 status_html = ("<div class=card><h3><span class='status-dot d-warn'></span>上次生成被中断</h3>"
-                               "<p>应用重启时计划生成没有完成（指纹缓存都在，重新生成会很快跳过已核对的部分语义，需重新核对）。</p></div>"
+                               "<p>计划已停止或中断，扫描结果仍保留。</p></div>"
                                f"<p><a class='btn big' href='{self.px}/review'>返回审阅重新生成</a></p>")
             elif view["status"] == tasks.FAILED:
                 status_html = ("<div class=card><h3><span class='status-dot d-err'></span>生成失败</h3>"
                                f"<pre>{html.escape(str(view['error'] or ''))}</pre></div>"
                                f"<p><a class='btn' href='{self.px}/review'>返回审阅重新生成</a></p>")
+            elif view["plan_id"] and tasks.completed_apply(self.cfg(), view["plan_id"]):
+                status_html = ("<div class=card><h3>此计划已执行完成</h3>"
+                               f"<a class=btn href='{self.px}/plan-review{task_q}'>查看执行记录</a></div>")
             elif view["plan_id"]:
                 status_html = ("<div class=card><h3><span class='status-dot d-ok'></span>计划已生成，等待确认</h3>"
                                "<p>核对已完成。请查看计划内容，确认后再执行。</p></div>"
@@ -2350,6 +2412,7 @@ vdPoll('""" + self.px + """/plan-status""" + task_q + """',st=>{
                                    "<p class=hint>请到「审阅」页勾选要删除的文件，然后点「生成清理计划」。</p></div>"
                                    f"<p><a class='btn big' href='{self.px}/review'>去审阅</a> "
                                    f"<a class='btn ghost' href='{self.px}/'>返回概览</a></p>")
+            status_html += f"<p><a class='btn ghost' href='{self.px}/'>返回概览重新扫描</a></p>"
             self.page("<h1>清理计划生成状态</h1>" + status_html, active="home")
             return
         out_json = dict(view)
@@ -2379,7 +2442,13 @@ vdPoll('""" + self.px + """/plan-status""" + task_q + """',st=>{
         except tasks.Busy as busy:
             self.busy_page(busy)
             return
-        threading.Thread(target=apply_worker, args=(cfg, plan_id, confirm), daemon=True).start()
+        try:
+            threading.Thread(target=apply_worker, args=(cfg, plan_id, confirm), daemon=True).start()
+        except Exception as e:
+            self._fail_claimed_task(cfg, task["id"], e)
+            self.note_exception(e)
+            self.page(self.error_body("无法启动后台任务", str(e)), status=500, active="home")
+            return
         # §四B：POST 成功一律 303 → 绑定任务的删除状态页；进度轮询与完成后的
         # 结果页跳转都由该 GET 页承担，POST 响应体不含任何脚本。
         self.redirect("/apply-status?task=" + task["id"])
@@ -2577,7 +2646,7 @@ def tool_versions(cfg):
 
 
 def plan_worker(cfg, scan_id, selections):
-    """计划复核（逐文件 SHA+ffprobe）对大库可能持续数十分钟，放后台跑。
+    """计划复核（逐文件哈希校验）对大库可能持续数十分钟，放后台跑。
 
     任务占用在 post_plan（请求线程）完成；v.plan 内部收养并终结任务行
     （成功/失败/完整结果持久化）。§5A 计划生成与预演分离：任务 SUCCESS 只代表
@@ -2587,13 +2656,21 @@ def plan_worker(cfg, scan_id, selections):
     顶栏胶囊与旧状态兼容。"""
     try:
         result = v.plan(cfg, scan_id, selections)
+    except v.Cancelled:
+        v.write_progress(cfg, {"phase": "interrupted", "scan_id": scan_id})
+        return
     except Exception as e:
         import traceback
         traceback.print_exc(file=sys.stderr)
         sys.stderr.flush()
+        if cfg.get("_task_id"):
+            tasks.finish(cfg, tasks.FAILED, error=str(e)[:500])
         v.write_progress(cfg, {"phase": "plan_error", "error": str(e)[:500],
                                "done": 0, "total": 0, "current": "", "started": ""})
         return
+    v.write_progress(cfg, {"phase": "plan_ready", "plan_id": result["plan_id"],
+                           "delete_files": result["delete_files"], "logical_bytes": result["logical_bytes"],
+                           "done": 1, "total": 1, "current": "", "started": ""})
     preview = {"ok": True, "detail": None}
     try:
         preview["detail"] = v.apply(cfg, result["plan_id"])  # 预演明细仅本进程确认页展示
@@ -2603,9 +2680,6 @@ def plan_worker(cfg, scan_id, selections):
         sys.stderr.flush()
         preview = {"ok": False, "error": str(e)[:500]}
     _PLAN_PREVIEW[result["plan_id"]] = preview
-    v.write_progress(cfg, {"phase": "plan_ready", "plan_id": result["plan_id"],
-                           "delete_files": result["delete_files"], "logical_bytes": result["logical_bytes"],
-                           "done": 1, "total": 1, "current": "", "started": ""})
 
 
 def apply_worker(cfg, plan_id, confirm):
@@ -2614,15 +2688,19 @@ def apply_worker(cfg, plan_id, confirm):
     任务占用在 post_apply 完成；v.apply 内部收养并终结任务行：成功/完整结果，
     中途结束结合 journal 经 tasks.apply_outcome 定级 verify/partial/failed
     （§5B：不可证未执行一律 verify 待核实）。"""
+    task_id = cfg.get("_task_id")
     try:
         result = v.apply(cfg, plan_id, execute=True, confirm=confirm)
-        v.write_progress(cfg, {"phase": "apply_done", "done": result.get("deleted_files", 0),
+        v.write_progress(cfg, {"phase": "apply_done", "task": task_id, "done": result.get("deleted_files", 0),
                                "total": result.get("deleted_files", 0), "current": "",
                                "freed": result.get("logical_bytes", 0), "started": ""})
     except Exception as e:
         import traceback
         traceback.print_exc(file=sys.stderr)
         sys.stderr.flush()
+        # 二次前置校验可能在 tasks.run 收养之前失败。
+        if cfg.get("_task_id"):
+            tasks.finish(cfg, tasks.FAILED, error=str(e)[:500])
         v.write_progress(cfg, {"phase": "apply_error", "error": str(e)[:500],
                                "done": 0, "total": 0, "current": "", "started": ""})
 

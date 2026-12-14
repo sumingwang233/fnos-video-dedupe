@@ -661,6 +661,134 @@ class WebuiAuthTests(unittest.TestCase):
         self.assertIn("清理执行未完成", body)
         self.assertIn("磁盘权限不足", body)
 
+    def test_cleaned_selection_can_rescan_after_reopen(self):
+        cfg = v.read_config(webui.Handler.config)
+        cfg["scan_mode"] = "exact"
+        duplicate = Path(self.tmp.name) / "media" / "b.mp4"
+        duplicate.write_bytes(b"x" * 16)
+        sid = v.inventory(cfg)["scan_id"]
+        picks = [{"root": "m", "rel": "b.mp4"}]
+        result = v.plan(cfg, sid, picks)
+        self.assertEqual(result["delete_files"], 1)
+        duplicate.rename(duplicate.with_suffix(".removed"))
+        self._write_progress({"phase": "apply_done", "done": 1})
+        webui._reconcile_on_start(webui.Handler.config)
+        body = self.request("/", headers=ADMIN_HDR)[1]
+        self.assertIn("上次清理已完成", body)
+        self.assertNotIn("空闲，尚未扫描", body)
+        webui.plan_worker(cfg, sid, picks)
+        self.assertEqual(v.read_progress(cfg)["phase"], "plan_error")
+        webui._reconcile_on_start(webui.Handler.config)
+        body = self.request("/", headers=ADMIN_HDR)[1]
+        self.assertIn("action='/scan' data-scan-scope", body)
+        self.assertIsNone(tasks.active(cfg))
+        token = self._csrf()
+        status, loc, _ = self.request_noredirect("/scan", method="POST", headers=ADMIN_HDR,
+            data="csrf=" + token + "&scope_mode=pick&scope=m%3A&scan_mode=exact")
+        self.assertEqual(status, 303)
+        tid = loc.split("task=")[1]
+        for _ in range(200):
+            row = tasks.get(cfg, tid)
+            if row["status"] not in tasks.ACTIVE:
+                break
+            time.sleep(0.025)
+        self.assertEqual(row["status"], tasks.SUCCESS)
+        self.assertNotEqual(row["scan_id"], sid)
+        self.assertEqual(v.read_progress(cfg)["summary"]["exact_groups"], 0)
+
+    def test_old_preview_does_not_reopen_completed_plan(self):
+        cfg = v.read_config(webui.Handler.config)
+        pid = "a" * 64
+        plan = tasks.claim(cfg, "plan")
+        tasks.finish(cfg, tasks.SUCCESS, result={"plan_id": pid})
+        applied = tasks.claim(cfg, "apply", plan_id=pid)
+        tasks.finish(cfg, tasks.SUCCESS, result={"deleted_files": 1})
+        self._write_progress({"phase": "plan_ready", "plan_id": pid})
+        self.assertEqual(json.loads(self.request("/progress", headers=ADMIN_HDR)[1])["phase"], "apply_done")
+        self.assertIn("apply-result?task=" + applied["id"], self.request("/", headers=ADMIN_HDR)[1])
+        for path in ("/plan-review", "/plan-status"):
+            body = self.request(path + "?task=" + plan["id"], headers=ADMIN_HDR)[1]
+            self.assertIn("此计划已执行完成", body)
+            self.assertNotIn("确认执行删除", body)
+
+    def test_rescan_available_after_plan_and_apply(self):
+        for phase in ("plan_ready", "plan_error", "apply_error", "apply_done"):
+            with self.subTest(phase=phase):
+                self._write_progress({"phase": phase})
+                body = self.request("/app/video-dedupe/", headers=ADMIN_HDR)[1]
+                self.assertIn("action='/app/video-dedupe/scan' data-scan-scope", body)
+                self.assertIn("重新扫描", body)
+
+    def test_stop_plan_before_publish(self):
+        cfg = v.read_config(webui.Handler.config)
+        cfg["scan_mode"] = "exact"
+        (Path(self.tmp.name) / "media" / "b.mp4").write_bytes(b"x" * 16)
+        sid = v.inventory(cfg)["scan_id"]
+        tid = tasks.claim(cfg, "plan", scan_id=sid)["id"]
+        for url in ("/", "/plan-status?task=" + tid):
+            self.assertIn("停止生成计划", self.request(url, headers=ADMIN_HDR)[1])
+        token = self._csrf()
+        for suffix, expected in (("", 400), ("&task=wrong", 400), ("&task=" + tid, 303)):
+            status, _, _ = self.request_noredirect("/cancel", method="POST", headers=ADMIN_HDR,
+                                                  data="csrf=" + token + suffix)
+            self.assertEqual(status, expected)
+        webui.plan_worker(cfg, sid, [{"root": "m", "rel": "b.mp4"}])
+        self.assertEqual(tasks.get(cfg, tid)["status"], tasks.INTERRUPTED)
+        self.assertFalse(v.cancel_path(cfg).exists())
+        self.assertFalse(list(Path(cfg["state_dir"]).glob("*.plan.json")))
+        self.assertIsNone(tasks.active(cfg))
+
+    def test_plan_poll_recovers_after_busy_startup(self):
+        cfg = v.read_config(webui.Handler.config)
+        token = self._csrf()
+        with mock.patch.object(tasks, "_now", return_value=1):
+            tid = tasks.claim(cfg, "plan")["id"]
+        url = "/plan-status?task=" + tid
+        def poll():
+            status, body = self.request(url, headers={**ADMIN_HDR, "Accept": "application/json"})
+            self.assertEqual(status, 200)
+            return json.loads(body)
+        with tasks.oplock(cfg):
+            webui._reconcile_on_start(webui.Handler.config)
+            self.assertTrue(poll()["running"])
+            self.assertFalse(poll().get("recoverable"))
+        self.assertTrue(poll().get("recoverable"))
+        self.assertIn("长时间没有进展", self.request(url, headers=ADMIN_HDR)[1])
+        self.assertEqual(tasks.get(cfg, tid)["status"], tasks.RUNNING)
+        with tasks.oplock(cfg):
+            self.assertEqual(self.request("/scan", method="POST", headers=ADMIN_HDR,
+                                          data="csrf=" + token)[0], 503)
+        status, _, _ = self.request_noredirect("/scan", method="POST", headers=ADMIN_HDR,
+                                              data="csrf=" + token + "&scan_mode=exact")
+        self.assertEqual(status, 303)
+        self.assertEqual(tasks.get(cfg, tid)["status"], tasks.INTERRUPTED)
+        for _ in range(100):
+            if not tasks.active(cfg):
+                break
+            time.sleep(0.05)
+        self.assertEqual(tasks.latest(cfg, "scan")["status"], tasks.SUCCESS)
+
+    def test_stale_plan_rescan_requires_free_lock(self):
+        cfg = v.read_config(webui.Handler.config)
+        with mock.patch.object(tasks, "_now", return_value=1):
+            tid = tasks.claim(cfg, "plan")["id"]
+        with tasks.oplock(cfg):
+            self.assertNotIn("长时间没有进展", self.request("/", headers=ADMIN_HDR)[1])
+            with self.assertRaises(tasks.Busy):
+                tasks.claim(dict(cfg), "scan")
+        self.assertIn("长时间没有进展", self.request("/", headers=ADMIN_HDR)[1])
+        tasks.claim(cfg, "scan")
+        self.assertEqual(tasks.get(cfg, tid)["status"], tasks.INTERRUPTED)
+        tasks.finish(cfg, tasks.INTERRUPTED)
+
+    def test_worker_precheck_does_not_leave_active_task(self):
+        cfg = v.read_config(webui.Handler.config)
+        tid = tasks.claim(cfg, "apply", plan_id="a" * 64)["id"]
+        with mock.patch.object(v, "validate_apply_preconditions", side_effect=v.Unsafe("计划失效")):
+            webui.apply_worker(cfg, "a" * 64, "a" * 64)
+        self.assertEqual(tasks.get(cfg, tid)["status"], tasks.FAILED)
+        self.assertIsNone(tasks.active(cfg))
+
     def test_config_cache_clean_post_route(self):
         token = self._csrf()
         status, loc, _ = self.request_noredirect("/cache/clean", method="POST", headers=ADMIN_HDR, data="csrf=" + token)

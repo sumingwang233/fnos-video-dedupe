@@ -55,7 +55,7 @@ def fetch_noredirect(base_url, path, method="GET", headers=None, data=None):
 class WebuiAuthTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        base = Path(self.tmp.name)
+        base = Path(self.tmp.name).resolve()
         media = base / "media"
         media.mkdir()
         (media / "a.mp4").write_bytes(b"x" * 16)
@@ -357,7 +357,7 @@ class WebuiAuthTests(unittest.TestCase):
         self.assertIn(f"应用版本 <code>{version}</code>", body)
 
     def _write_progress(self, data):
-        state = Path(self.tmp.name) / "state"
+        state = Path(self.tmp.name).resolve() / "state"
         state.mkdir(exist_ok=True)
         (state / "progress.json").write_text(json.dumps(data), encoding="utf-8")
 
@@ -438,7 +438,7 @@ class WebuiAuthTests(unittest.TestCase):
         tasks.finish(cfg, tasks.SUCCESS, result={
             "dry_run": False, "plan_id": "t" * 64, "deleted_files": 2, "logical_bytes": 4 * 2**20,
             "free_bytes_before": {"m": 2**30}, "free_bytes_after": {"m": 2 * 2**30},
-            "journal": str(Path(self.tmp.name) / "state" / "t.journal.json"), "note": "x"})
+            "journal": str(Path(self.tmp.name).resolve() / "state" / "t.journal.json"), "note": "x"})
         status, body = self.request("/apply-result", headers=ADMIN_HDR)
         self.assertEqual(status, 200)
         self.assertIn("清理完成", body)
@@ -448,7 +448,7 @@ class WebuiAuthTests(unittest.TestCase):
         # Review 26.10.12 P1：引擎 free_bytes_before/after 是 {root_id: 剩余字节}
         # （videodedupe.free_space 按授权目录组织），结果页必须遍历汇总而不是
         # 当作单个数字相除——旧实现在这里 TypeError 变 500。结果来自任务行。
-        base = Path(self.tmp.name)
+        base = Path(self.tmp.name).resolve()
         for name in ("mediaA", "mediaB"):
             (base / name).mkdir(exist_ok=True)
             (base / name / "v.mp4").write_bytes(b"x" * 16)
@@ -607,7 +607,7 @@ class WebuiAuthTests(unittest.TestCase):
         # §四B：GET 只读——不创建任务行、不写 progress.json。旧 GET /apply 同步
         # 跑核验预演的副作用已移除（Review 26.10.12 §四B 末条），只剩引导页。
         cfg = v.read_config(webui.Handler.config)
-        state = Path(self.tmp.name) / "state"
+        state = Path(self.tmp.name).resolve() / "state"
         for path in ("/apply", "/apply?plan=whatever&confirm=whatever", "/plan-status",
                      "/plan-review", "/apply-status", "/apply-result", "/progress", "/"):
             with self.subTest(path=path):
@@ -635,6 +635,52 @@ class WebuiAuthTests(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertIn("确认信息不匹配", body)
         self.assertIsNone(tasks.active(cfg))  # 拒绝发生在占用任务之前，不留任务行
+        # 无效/不存在的 plan_id 即使 confirm 一致，也在 claim 前拒绝且不落虚假 VERIFY 行
+        missing_pid = "f" * 64
+        status, body = self.request("/apply", method="POST", headers=ADMIN_HDR,
+                                    data="csrf=" + token + f"&plan={missing_pid}&confirm={missing_pid}")
+        self.assertEqual(status, 400)
+        self.assertIsNone(tasks.latest(cfg, "apply"))
+
+    def test_home_renders_interrupted_and_error_phases(self):
+        cfg = v.read_config(webui.Handler.config)
+        self._write_progress({"phase": "discover", "found": 3, "done": 0, "total": 0})
+        webui._reconcile_on_start(webui.Handler.config)
+        self.assertEqual((v.read_progress(cfg) or {}).get("phase"), "interrupted")
+        status, body = self.request("/", headers=ADMIN_HDR)
+        self.assertEqual(status, 200)
+        self.assertIn("上次任务被中断", body)
+        self._write_progress({"phase": "plan_error", "error": "计划校验不通过"})
+        status, body = self.request("/", headers=ADMIN_HDR)
+        self.assertEqual(status, 200)
+        self.assertIn("生成清理计划失败", body)
+        self.assertIn("计划校验不通过", body)
+        self._write_progress({"phase": "apply_error", "error": "磁盘权限不足"})
+        status, body = self.request("/", headers=ADMIN_HDR)
+        self.assertEqual(status, 200)
+        self.assertIn("清理执行未完成", body)
+        self.assertIn("磁盘权限不足", body)
+
+    def test_config_cache_clean_post_route(self):
+        token = self._csrf()
+        status, loc, _ = self.request_noredirect("/cache/clean", method="POST", headers=ADMIN_HDR, data="csrf=" + token)
+        self.assertEqual(status, 303)
+        self.assertIn("/config?cleaned=1", loc)
+        status, body = self.request(loc, headers=ADMIN_HDR)
+        self.assertEqual(status, 200)
+        self.assertIn("已清理无用缓存", body)
+
+    def test_sqlite_locked_returns_503(self):
+        with mock.patch.object(v, "load_groups", side_effect=sqlite3.OperationalError("database is locked")):
+            cfg = v.read_config(webui.Handler.config)
+            sid = "0123456789abcdef0123456789abcdef"
+            with v.state(cfg) as db:
+                db.execute("INSERT INTO scans(id,config,roots,created,scope,summary) VALUES(?,?,?,?,NULL,NULL)",
+                           (sid, v.config_identity(cfg), v.canonical(v.root_identities(cfg)), "2026-12-06T00:00:00Z"))
+                db.commit()
+            status, body = self.request(f"/review?scan={sid}", headers=ADMIN_HDR)
+            self.assertEqual(status, 503)
+            self.assertIn("数据库或任务正忙", body)
 
     def test_scan_progress_three_phases_no_fake_eta(self):
         # §三.2 三阶段进度：查找视频（总数未知只报已发现数、无进度条）→ 识别内容
@@ -942,7 +988,7 @@ class WebuiAuthTests(unittest.TestCase):
         # 初次进入不自动选中任何清理项；批量建议只在用户点「应用建议」后生效，
         # 受保护副本优先保留；外挂字幕差异的组跳过批量处理并列出原因；
         # 每个文件明确标注 受保护/保留（点击后由脚本翻为 待清理）。
-        base = Path(self.tmp.name)
+        base = Path(self.tmp.name).resolve()
         ref = base / "ref"
         ref.mkdir()
         (base / "media" / "b.mp4").write_bytes(b"x" * 16)      # 与 a.mp4 字节一致
@@ -998,7 +1044,7 @@ class ReviewPaginationDraftTests(unittest.TestCase):
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        base = Path(self.tmp.name)
+        base = Path(self.tmp.name).resolve()
         self.media, self.media2 = base / "media", base / "media2"
         self.media.mkdir()
         self.media2.mkdir()
@@ -1136,6 +1182,14 @@ class ReviewPaginationDraftTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(body.count("class='tile"), 30)
         self.assertIn("合计", body)  # 全部成员加载后才显示合计大小
+
+    def test_review_large_group_hidden_picks_preserved(self):
+        # 折叠大组仍保留第 13..N 个成员的隐藏 checkbox，避免应用建议漏勾或保存草稿清空后半段
+        status, body = self.request(f"/review?scan={self.scan}&q=big", headers=ADMIN_HDR)
+        self.assertEqual(status, 200)
+        self.assertEqual(body.count("class='tile"), webui.Handler.GROUP_MEMBER_PREVIEW)
+        self.assertEqual(body.count("data-hidden-pick=1"), 30 - webui.Handler.GROUP_MEMBER_PREVIEW)
+        self.assertEqual(body.count("name=sel "), 30)
 
     def first_gid_and_key(self):
         status, body = self.request("/review?scan=" + self.scan, headers=ADMIN_HDR)
@@ -1294,7 +1348,7 @@ class CompareAndConfirmTests(unittest.TestCase):
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        base = Path(self.tmp.name)
+        base = Path(self.tmp.name).resolve()
         self.media = base / "media"
         self.media.mkdir()
         (self.media / "va.mp4").write_bytes(b"A" * 3000)
@@ -1428,7 +1482,7 @@ class CompareAndConfirmTests(unittest.TestCase):
         # GET 里跑 ffmpeg；读取边界（非法位置/不属于本扫描/扫描后 stat 变化）
         # 与旧口径一致。
         frame_bytes = b"\xff\xd8" + b"frame" * 10
-        previews = Path(self.tmp.name) / "state" / "previews"
+        previews = Path(self.tmp.name).resolve() / "state" / "previews"
         previews.mkdir(parents=True, exist_ok=True)
         (previews / "f.jpg").write_bytes(frame_bytes)
         cached = [{"pos": 0.5, "t": 50.0, "img": "f.jpg"}]
@@ -1472,7 +1526,7 @@ class CompareAndConfirmTests(unittest.TestCase):
                                     data=f"csrf={token}&scan={self.scan}&f=m:ghost.mp4")
         self.assertEqual(status, 404)
         # 3) 正常生成：mock 落真实缓存文件（preview_frames 的落盘行为），GET 可读
-        previews = Path(self.tmp.name) / "state" / "previews"
+        previews = Path(self.tmp.name).resolve() / "state" / "previews"
         previews.mkdir(parents=True, exist_ok=True)
         (previews / "g.jpg").write_bytes(b"\xff\xd8" + b"gen" * 8)
 
@@ -1699,7 +1753,7 @@ class CompareExpandAllTests(unittest.TestCase):
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        base = Path(self.tmp.name)
+        base = Path(self.tmp.name).resolve()
         self.media = base / "media"
         self.media.mkdir()
         metas = {}
@@ -1785,7 +1839,7 @@ class CompareSplitScenarioTests(unittest.TestCase):
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        base = Path(self.tmp.name)
+        base = Path(self.tmp.name).resolve()
         self.media = base / "media"
         self.media.mkdir()
         (self.media / "ra.mp4").write_bytes(b"R" * 3000)
@@ -1926,6 +1980,151 @@ class CompareSplitScenarioTests(unittest.TestCase):
         self.assertEqual(status, 200)
         status, body = self.request(f"/compare?scan={self.scan}&gid={gid}", headers=ADMIN_HDR)
         self.assertNotIn("不在本页展示", body)
+
+    def test_review_visual_single_vhash_no_stopiteration(self):
+        # 混合/异常组里若只有 1 个成员有 vhash，审阅页不能抛 StopIteration 500
+        cfg = v.read_config(webui.Handler.config)
+        with v.state(cfg) as db:
+            db.execute("INSERT INTO groups(scan,gid,kind,members,exacts,suggest) VALUES(?,?,?,?,?,?)",
+                       (self.scan, "visual:onlyone", "visual",
+                        v.canonical(["m:xa.mp4", "m:ra.mp4"]), "[]",
+                        v.canonical({"clean": [], "keep": {}, "skipped": [], "manual": ["m:xa.mp4", "m:ra.mp4"]})))
+            db.commit()
+        status, body = self.request(f"/review?scan={self.scan}&kind=visual", headers=ADMIN_HDR)
+        self.assertEqual(status, 200)
+        self.assertIn("visual:onlyone", body)
+
+
+class WebuiV320Tests(unittest.TestCase):
+    """v3.2.0 Web UI 迭代：扫描模式/最小体积选择、加速偏好设置、根目录清单防重复名、deep 模式计划前校验一致。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        base = Path(self.tmp.name).resolve()
+        self.media = base / "media"
+        self.media.mkdir()
+        (self.media / "a.mp4").write_bytes(b"X" * 160)
+        (self.media / "b.mp4").write_bytes(b"X" * 160)
+        sub = self.media / "sub"
+        sub.mkdir()
+        (sub / "c.mp4").write_bytes(b"Y" * 200)
+        (sub / "d.mp4").write_bytes(b"Y" * 200)
+        config = base / "config.json"
+        config.write_text(json.dumps({
+            "state_dir": str(base / "state"),
+            "roots": [{"id": "m", "path": str(self.media), "role": "cleanup", "exclude": []}],
+        }), encoding="utf-8")
+        webui.Handler.config = str(config)
+        self.cfg = v.read_config(config)
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), webui.Handler)
+        self.server.gateway = True
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.base_url = f"http://127.0.0.1:{self.server.server_address[1]}"
+
+    def tearDown(self):
+        v.clear_hwaccel_cache()
+        self.server.shutdown()
+        self.server.server_close()
+        self.tmp.cleanup()
+
+    def request(self, path, method="GET", headers=None, data=None):
+        return fetch(self.base_url, path, method=method, headers=headers, data=data)
+
+    def csrf(self):
+        status, body = self.request("/", headers=ADMIN_HDR)
+        self.assertEqual(status, 200)
+        self.assertEqual(body.count('"') % 2, 0, "首页存在未闭合双引号")
+        return re.search(r"name=csrf value='([0-9a-f]{16,})'", body).group(1)
+
+    def test_home_scan_strategy_and_post_scan_options(self):
+        token = self.csrf()
+        status, body = self.request("/", headers=ADMIN_HDR)
+        self.assertEqual(status, 200)
+        self.assertIn("name=vd-scan-strategy", body)
+        self.assertIn("name=vd-scan-mode", body)
+        self.assertIn("id=vd-min-size", body)
+        # 非法模式/阈值：400 且不占任务
+        for bad in ("scan_mode=bogus", "min_size_mb=99"):
+            status, err_body = self.request("/scan", method="POST", headers=ADMIN_HDR, data="csrf=" + token + "&" + bad)
+            self.assertEqual(status, 400)
+            self.assertIsNone(tasks.active(self.cfg))
+        # 合法参数：303 并持久化偏好、透传给 scan_worker
+        seen_cfg = {}
+        def fake_worker(cfg_):
+            seen_cfg.update(cfg_)
+        with mock.patch.object(webui, "scan_worker", side_effect=fake_worker):
+            status, loc, _ = fetch_noredirect(self.base_url, "/scan", method="POST", headers=ADMIN_HDR,
+                                               data="csrf=" + token + "&scan_mode=exact&min_size_mb=10")
+            self.assertEqual(status, 303)
+            tasks.finish(self.cfg, tasks.FAILED, error="test", task_id=loc.rsplit("=", 1)[1])
+        self.assertEqual(seen_cfg.get("scan_mode"), "exact")
+        self.assertEqual(seen_cfg.get("min_size_mb"), 10)
+        self.assertEqual(v.read_preferences(self.cfg)["scan_mode"], "exact")
+        status, body = self.request("/", headers=ADMIN_HDR)
+        self.assertIn("value='exact' checked", body)
+
+    def test_config_preferences_post_and_hwaccel_display(self):
+        token = self.csrf()
+        status, body = self.request("/config", headers=ADMIN_HDR)
+        self.assertEqual(status, 200)
+        self.assertEqual(body.count('"') % 2, 0, "设置页存在未闭合双引号")
+        self.assertIn("解码加速与性能", body)
+        # 未带 CSRF → 403
+        status, _ = self.request("/preferences", method="POST", headers=ADMIN_HDR, data="hwaccel=vaapi&perf_profile=balanced")
+        self.assertEqual(status, 403)
+        # 非法参数 → 400
+        status, _ = self.request("/preferences", method="POST", headers=ADMIN_HDR,
+                                 data="csrf=" + token + "&hwaccel=metal&perf_profile=eco")
+        self.assertEqual(status, 400)
+        # 合法保存 → 303 & 持久化
+        status, loc, _ = fetch_noredirect(self.base_url, "/preferences", method="POST", headers=ADMIN_HDR,
+                                           data="csrf=" + token + "&hwaccel=vaapi&perf_profile=balanced")
+        self.assertEqual(status, 303)
+        self.assertEqual(loc, "/config?saved=1")
+        status, body = self.request(loc, headers=ADMIN_HDR)
+        self.assertIn("解码加速与资源占用设置已保存", body)
+        self.assertEqual(v.read_preferences(self.cfg)["hwaccel"], "vaapi")
+        self.assertEqual(v.read_preferences(self.cfg)["perf_profile"], "balanced")
+
+    def test_plan_listing_no_duplicate_root_filename(self):
+        scan = v.inventory(dict(self.cfg, scan_mode="exact"))
+        plan = v.plan(self.cfg, scan["scan_id"], [
+            {"root": "m", "rel": "b.mp4"},
+            {"root": "m", "rel": "sub/d.mp4"},
+        ])
+        t = tasks.claim(self.cfg, "plan", scan_id=scan["scan_id"])
+        tasks.finish(self.cfg, tasks.SUCCESS, result=plan, task_id=t["id"])
+        status, body = self.request("/plan-review?task=" + t["id"], headers=ADMIN_HDR)
+        self.assertEqual(status, 200)
+        self.assertIn("<b>b.mp4</b></td>", body)
+        self.assertNotIn("<b>b.mp4</b><span class=dir", body)
+        self.assertIn("<b>d.mp4</b><span class=dir title='sub/d.mp4'>sub/d.mp4</span>", body)
+
+    def test_deep_mode_plan_precheck_matches_scan_options(self):
+        d1, d2 = self.media / "deep1.mp4", self.media / "deep2.mp4"
+        d1.write_bytes(b"D1" * 90)
+        d2.write_bytes(b"D2" * 95)
+        durs = {"deep1.mp4": 100.0, "deep2.mp4": 110.0, "a.mp4": 300.0, "b.mp4": 300.0, "c.mp4": 500.0, "d.mp4": 500.0}
+        vhs = {"deep1.mp4": [0] * 5, "deep2.mp4": [(1 << 12) - 1] * 5}
+        with mock.patch.object(v, "probe_media", lambda c, p: {"duration": durs[Path(p).name], "width": 640, "height": 360, "codec": "h264", "fps": "24/1", "bitrate": "1000", "tracks": []}), \
+             mock.patch.object(v, "visual_fingerprint", lambda c, p, d: vhs.get(Path(p).name, [0] * 5)), \
+             mock.patch.object(v, "thumbnail", lambda c, p, pos, n: n):
+            scan = v.inventory(dict(self.cfg, scan_mode="deep"))
+        with v.state(self.cfg, exclusive=False) as db:
+            vg = next(g for g in v.load_groups(db, scan["scan_id"]) if "m:deep1.mp4" in g["members"])
+        token = self.csrf()
+        status, out = self.request("/draft", method="POST", headers=ADMIN_HDR,
+                                   data="csrf=%s&scan=%s&rev=0&draft=%s" % (
+                                       token, scan["scan_id"],
+                                       quote(json.dumps({vg["gid"]: {"clean": ["m:deep2.mp4"], "skip": False}}))))
+        self.assertEqual(status, 200)
+        rev = json.loads(out)["rev"]
+        with mock.patch.object(webui, "plan_worker") as worker:
+            status, loc, _ = fetch_noredirect(self.base_url, "/plan", method="POST", headers=ADMIN_HDR,
+                                               data=f"csrf={token}&scan={scan['scan_id']}&draft_rev={rev}")
+            self.assertEqual(status, 303)
+            self.assertEqual(worker.call_count, 1)
+            tasks.finish(self.cfg, tasks.FAILED, error="test", task_id=loc.rsplit("=", 1)[1])
 
 
 if __name__ == "__main__":

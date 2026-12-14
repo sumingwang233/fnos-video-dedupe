@@ -43,7 +43,8 @@ document.addEventListener('submit',e=>{
     else if(ph==='grouping'){s='整理结果'+(pct!==null?' '+pct+'%':'');c='st-run';}
     else if(ph==='planning'){s='生成计划'+(pct!==null?' '+pct+'%':'');c='st-run';}
     else if(ph==='applying'){s='删除中'+(pct!==null?' '+pct+'%':'');c='st-run';}
-    else if(ph==='error'){s='出错';c='st-err';}
+    else if(ph==='error'||ph==='plan_error'||ph==='apply_error'){s='出错';c='st-err';}
+    else if(ph==='interrupted'){s='已中断';c='st-err';}
     else if(ph==='cancelled'){s='扫描已停止';}
     else if(ph==='apply_done'){s='清理完成';c='st-ok';}
     else if(ph==='plan_ready'){s='待确认删除';c='st-ok';}
@@ -86,30 +87,37 @@ function togglePick(btn){
 // 清理项；用户点「应用建议」才按服务端建议批量勾选。clean=标记待清理，
 // reset=建议保留（含受保护副本）。被跳过（字幕差异/读取异常）的组与画面
 // 相似成员不在表内——应用建议不会改动它们的人工判断。
+function setPick(cb,on){
+  if(!cb||cb.disabled)return;
+  const tile=cb.closest('.tile');
+  if(tile){setTile(tile,on);return;}
+  if(cb.checked===on)return;
+  cb.checked=on;
+  if(typeof vdMarkDirty==='function')vdMarkDirty();
+}
 var VD_SUGGEST={};
 function applySuggest(gid){
   const map={};
-  document.querySelectorAll('.tile input[type=checkbox]').forEach(cb=>map[cb.value]=cb.closest('.tile'));
+  document.querySelectorAll('.card[data-gid] input[name=sel][type=checkbox]').forEach(cb=>map[cb.value]=cb);
   for(const g in VD_SUGGEST){
     if(gid&&g!==gid)continue;
     const s=VD_SUGGEST[g];
-    s.clean.forEach(k=>{if(map[k])setTile(map[k],true);});
-    s.reset.forEach(k=>{if(map[k])setTile(map[k],false);});
+    s.clean.forEach(k=>{if(map[k])setPick(map[k],true);});
+    s.reset.forEach(k=>{if(map[k])setPick(map[k],false);});
   }
 }
 function clearPicks(scope){
-  (scope||document).querySelectorAll('.tile').forEach(t=>setTile(t,false));
+  (scope||document).querySelectorAll('input[name=sel][type=checkbox]').forEach(cb=>setPick(cb,false));
 }
 // 画面相似组的批量标记（真机验收 26.10.14 反馈1）：按列表顺序保留第一份
 // 可选成员，其余全部预勾选待清理——只是代替逐个点击，安全门槛不变（受保护
 // 副本不可勾、每组至少保留一份、计划预演与执行终检照旧）。
 function markKeepFirst(card){
   let kept=false,marked=0;
-  card.querySelectorAll('.tile').forEach(function(tile){
-    if(tile.classList.contains('prot'))return;
+  card.querySelectorAll('input[name=sel][type=checkbox]').forEach(function(cb){
+    if(cb.disabled||cb.closest('.tile.prot'))return;
     if(!kept){kept=true;return;}
-    const cb=tile.querySelector('input');
-    if(cb&&!cb.checked){setTile(tile,true);marked++;}
+    if(!cb.checked){setPick(cb,true);marked++;}
   });
   return {kept:kept,marked:marked};
 }

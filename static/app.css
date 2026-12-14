@@ -112,6 +112,15 @@ ul.tree label{cursor:pointer}
 /* §三.1 扫描范围显式双模式（全部/自选）：原生 radio，自选未勾选禁止启动 */
 .mode-picker{display:flex;gap:20px;flex-wrap:wrap;margin:4px 0 12px;font-size:14px}
 .mode-picker label{display:inline-flex;align-items:center;gap:7px;cursor:pointer}
+.strategy-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;margin:8px 0 12px}
+.strategy-opt{display:flex;gap:9px;align-items:flex-start;padding:10px 12px;border:1px solid var(--line);border-radius:var(--r-s);background:var(--surface2);cursor:pointer;transition:border-color var(--dur) var(--ease),background var(--dur) var(--ease)}
+.strategy-opt:has(input:checked){border-color:var(--accent);background:var(--tint)}
+.strategy-opt input{margin-top:3px;flex:none}
+.strategy-opt strong{display:block;font-size:13.5px;color:var(--ink)}
+.strategy-opt span{display:block;font-size:12px;color:var(--muted);line-height:1.45;margin-top:2px}
+.form-row{display:flex;gap:14px;flex-wrap:wrap;align-items:center;margin:10px 0}
+.form-row label{font-size:13.5px;color:var(--ink-soft);display:inline-flex;align-items:center;gap:8px}
+.form-row select{padding:6px 10px;border:1px solid var(--line);border-radius:var(--r-s);background:var(--surface);color:var(--ink);font:inherit;font-size:13.5px}
 /* 审阅页：以图为主的卡片流（结构不变，Strata 皮） */
 .g-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 .g-head .grow{flex:1}
@@ -119,7 +128,7 @@ ul.tree label{cursor:pointer}
 .tile{position:relative;background:var(--surface);border:2px solid var(--line);border-radius:var(--r-s);padding:10px;transition:transform var(--dur) var(--ease),border-color var(--dur) var(--ease),box-shadow var(--dur) var(--ease)}
 .tile:hover{transform:translateY(-2px);border-color:color-mix(in srgb,var(--accent) 55%,var(--line))}
 .tile.prot{opacity:.6}
-.tile.sel{border-color:var(--accent);box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 25%,transparent);background:color-mix(in srgb,var(--tint) 45%,var(--surface))}
+.tile.sel{border-color:var(--danger);box-shadow:0 0 0 3px color-mix(in srgb,var(--danger) 25%,transparent);background:color-mix(in srgb,var(--danger-tint) 45%,var(--surface))}
 /* §三.3：点击画面进入比较（zoom-in 光标示意），勾选由显式按钮承担 */
 .thumblnk{display:block;cursor:zoom-in;border-radius:6px}
 .tile img{width:100%;height:126px;object-fit:cover;border-radius:6px;background:var(--surface2);display:block}
@@ -129,7 +138,7 @@ ul.tree label{cursor:pointer}
 .tile .meta .path{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .pickbtn{width:100%;margin-top:9px;padding:6px 10px;border:1px solid var(--line);border-radius:var(--r-s);background:transparent;color:var(--ink-soft);font-size:13px;font-weight:600;font-family:inherit;cursor:pointer;transition:border-color var(--dur) var(--ease),background var(--dur) var(--ease),color var(--dur) var(--ease)}
 .pickbtn:hover{border-color:var(--danger);color:var(--danger-text);background:var(--danger-tint)}
-.tile.sel .pickbtn{border-color:color-mix(in srgb,var(--accent) 45%,var(--line));color:var(--accent-text);background:var(--tint)}
+.tile.sel .pickbtn{border-color:color-mix(in srgb,var(--danger) 45%,var(--line));color:var(--danger-text);background:var(--danger-tint)}
 .tile.prot .pickbtn{display:none}
 .corner{position:absolute;top:10px;right:10px}
 .sticky{position:sticky;bottom:0;background:color-mix(in srgb,var(--surface) 90%,transparent);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);padding:14px 0;border-top:1px solid var(--line);display:flex;gap:12px;align-items:center;flex-wrap:wrap;z-index:5}

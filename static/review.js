@@ -27,7 +27,7 @@ function vdCollect(){
   var out={};
   document.querySelectorAll('.card[data-gid]').forEach(function(card){
     var clean=[];
-    card.querySelectorAll('.tile input[type=checkbox]').forEach(function(cb){
+    card.querySelectorAll('input[name=sel][type=checkbox]').forEach(function(cb){
       if(cb.checked){clean.push(cb.value);}
     });
     // 产品决策 2026-10-14：组内差异不再强制确认，confirmed 机制已移除——
@@ -127,6 +127,12 @@ if(VD_SCAN){
       },function(){
         vdFreeze(false);  // 保存失败：解冻；错误由状态条呈现、提交按钮保持禁用
       });
+    });
+    var ff=document.getElementById('filter-form');
+    if(ff)ff.addEventListener('submit',function(e){
+      if(!vdDirty()||vdErr==='conflict'||vdFrozen)return;
+      e.preventDefault();
+      saveLatest().then(function(){ff.submit();},function(){});
     });
     document.addEventListener('click',function(e){  // 翻页/筛选前保存：与自动保存共用循环
       var a=e.target&&e.target.closest?e.target.closest('a[href]'):null;

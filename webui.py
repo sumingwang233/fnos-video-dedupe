@@ -22,6 +22,7 @@ import secrets
 from pathlib import Path
 import socket
 import socketserver
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -61,7 +62,7 @@ MAX_BODY_BYTES = 4 * 1024 * 1024
 # CSRF：进程级随机令牌，渲染时注入所有 POST 表单，提交时统一比对。
 # 仅管理员能读到页面（即令牌），跨站请求拿不到它，故无法伪造表单提交。
 _CSRF_TOKEN = secrets.token_hex(32)
-_POST_FORM_RE = re.compile(r"(<form\b[^>]*\bmethod=post\b[^>]*>)")
+_POST_FORM_RE = re.compile(r"(<form\b[^>]*\bmethod\s*=\s*['\"]?post['\"]?[^>]*>)", re.IGNORECASE)
 
 # --- 清理执行入口（2026-10-23 产品决策放行；Review 26.10.12 §四A 阶段 0 结论）--
 # 阶段 0 真机验证确认系统回收站对第三方应用不可达（web API file.rm 即永久
@@ -197,7 +198,7 @@ class Handler(BaseHTTPRequestHandler):
                     .replace("{version}", "v" + v.VERSION))
         for name in ("logo", "home", "review", "cog", "moon", "sun"):
             head = head.replace("{ic_%s}" % name, ICONS[name])
-        data = (head + body + "</main></body></html>").encode("utf-8")
+        data = (head + v.safe_text(body) + "</main></body></html>").encode("utf-8", "replace")
         self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
@@ -207,7 +208,7 @@ class Handler(BaseHTTPRequestHandler):
             self._safe_write(data)
 
     def json_out(self, obj, status=200):
-        data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        data = json.dumps(v._sanitize_json(obj), ensure_ascii=False).encode("utf-8", "replace")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
@@ -375,7 +376,7 @@ class Handler(BaseHTTPRequestHandler):
             if url.path == "/":
                 self.get_home(parse_qs(url.query), active="home")
             elif url.path == "/config":
-                self.get_config(active="config")
+                self.get_config(parse_qs(url.query), active="config")
             elif url.path == "/progress":
                 self.get_progress()
             elif url.path == "/plan-status":
@@ -408,12 +409,13 @@ class Handler(BaseHTTPRequestHandler):
             self.page(self.error_body("无法完成该操作", str(e)), status=400, active="home")
         except BlockingIOError:
             self.page(self.error_body("扫描正在进行中", "扫描会占用一段时间，期间此页面暂停使用；请稍后刷新查看进度。"), status=503, active="home")
-        except (OSError, ValueError, KeyError) as e:
+        except (OSError, ValueError, KeyError, sqlite3.Error) as e:
             self.note_exception(e)
-            if "temporarily unavailable" in str(e) or "Errno 11" in str(e):
-                self.page(self.error_body("扫描正在进行中", "扫描会占用一段时间，期间此页面暂停使用；请稍后刷新查看进度。"), status=503, active="home")
+            msg = str(e)
+            if "temporarily unavailable" in msg or "Errno 11" in msg or "locked" in msg.lower() or "busy" in msg.lower():
+                self.page(self.error_body("数据库或任务正忙", "当前有后台任务正在读写状态库；请稍后刷新重试。"), status=503, active="home")
             else:
-                self.page(self.error_body("出错了", str(e)), status=500, active="home")
+                self.page(self.error_body("出错了", msg), status=500, active="home")
 
     def do_POST(self):
         url = urlparse(self.route())
@@ -435,6 +437,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.post_preview_generate(qs)
             elif url.path == "/report":
                 self.post_report(qs)
+            elif url.path == "/cache/clean":
+                self.post_cache_clean(qs)
+            elif url.path == "/preferences":
+                self.post_preferences(qs)
             else:
                 self.page("<h1>页面不存在</h1>", status=404, active="home")
         except v.Unsafe as e:
@@ -443,9 +449,13 @@ class Handler(BaseHTTPRequestHandler):
         except BlockingIOError as e:
             self.note_exception(e)
             self.page(self.error_body("扫描正在进行中", "请等待扫描完成后再执行该操作。"), status=503, active="home")
-        except (OSError, ValueError, KeyError) as e:
+        except (OSError, ValueError, KeyError, sqlite3.Error) as e:
             self.note_exception(e)
-            self.page(self.error_body("出错了", str(e)), status=500, active="home")
+            msg = str(e)
+            if "locked" in msg.lower() or "busy" in msg.lower():
+                self.page(self.error_body("数据库正忙", "后台任务正在占用状态库，请稍后重试。"), status=503, active="home")
+            else:
+                self.page(self.error_body("出错了", msg), status=500, active="home")
 
     @staticmethod
     def tail_log(cfg, lines=40):
@@ -499,6 +509,10 @@ class Handler(BaseHTTPRequestHandler):
             chain = ("done", "done", "act", "next")
         elif scanning:
             chain = ("act", "next", "next", "next")
+        elif phase == "apply_error":
+            chain = ("done", "done", "done", "err")
+        elif phase == "plan_error":
+            chain = ("done", "err", "next", "next")
         elif phase in {"error", "interrupted", "cancelled"}:
             chain = ("err", "next", "next", "next")
         elif phase == "plan_ready":
@@ -545,14 +559,16 @@ vdPoll('""" + self.px + """/apply-status',d=>{
   return false;
 });
 </script>""")
-        elif plan_running and phase == "planning":
-            done, total = progress.get("done", 0), progress.get("total", 0)
+        elif plan_running:
+            done = progress.get("done", 0) if phase == "planning" else 0
+            total = progress.get("total", 0) if phase == "planning" else 0
+            cur_text = str(progress.get("current", "")) if phase == "planning" else ""
             pct = min(99, int(done * 100 / total)) if total else 0
             parts.append("<div class=card id=planbox>"
                          "<h3><span class='status-dot d-run'></span>正在生成清理计划（已核对 <span id=p-done>"
                          f"{done:,}</span> / <span id=p-total>{total:,}</span> 个文件）</h3>"
                          "<div class=bar><div id=p-bar style='width:" + str(pct) + "%'></div></div>"
-                         f"<p class=hint>正在核对：<span id=p-cur>{html.escape(str(progress.get('current', '')))}</span>。"
+                         f"<p class=hint>正在核对：<span id=p-cur>{html.escape(cur_text)}</span>。"
                          "这一步只读文件、不做任何修改；完成后可在「审阅」页继续。</p>"
                          f"<p><a class='btn ghost' href='{self.px}/plan-status?task={active['id']}'>查看详细状态</a></p></div>")
             parts.append("""<script>
@@ -647,6 +663,21 @@ vdPoll('""" + self.px + """/progress',d=>{
                          f"<p class=hint>运行日志（最近部分）：</p>"
                          f"<pre>{html.escape(self.tail_log(cfg, 25))}</pre>"
                          f"<form method=post action='{self.px}/scan' data-scan-scope><button class=btn>重新尝试扫描</button></form></div>")
+        elif phase == "interrupted":
+            parts.append("<div class=card><h3><span class='status-dot d-warn'></span>上次任务被中断</h3>"
+                         "<p>应用重启或异常退出时任务没有执行完成；已成功计算的指纹缓存仍保留，<b>再次扫描会复用已有识别结果</b>。</p>"
+                         f"<p><a class='btn ghost' href='{self.px}/apply-status'>核对清理状态</a> "
+                         f"<a class='btn ghost' href='{self.px}/plan-status'>核对计划状态</a></p>"
+                         f"<form method=post action='{self.px}/scan' data-scan-scope><button class='btn big'>重新扫描</button></form></div>")
+        elif phase == "plan_error":
+            parts.append("<div class=card><h3><span class='status-dot d-err'></span>生成清理计划失败</h3>"
+                         f"<p><b>{html.escape(str(progress.get('error', '')))}</b></p>"
+                         f"<p><a class='btn' href='{self.px}/review'>返回审阅调整选择</a> "
+                         f"<a class='btn ghost' href='{self.px}/plan-status'>查看计划状态</a></p></div>")
+        elif phase == "apply_error":
+            parts.append("<div class=card><h3><span class='status-dot d-err'></span>清理执行未完成</h3>"
+                         f"<p><b>{html.escape(str(progress.get('error', '')))}</b></p>"
+                         f"<p><a class='btn' href='{self.px}/apply-status'>查看删除状态与日志核对</a></p></div>")
         elif phase == "cancelled":
             # §三.2 已停止：独立结束状态——给停止位置、数量与「复用已有识别结果」
             # 的明确说法（缓存键 (path,stat)，不称精确断点续跑）。
@@ -678,6 +709,9 @@ vdPoll('""" + self.px + """/progress',d=>{
                 if summary:
                     stats = (f"<p class=hint>共识别 {summary.get('files', 0):,} 个视频："
                              f"完全重复 {summary.get('exact_groups', 0):,} 组、画面相似 {summary.get('visual_groups', 0):,} 组。</p>")
+                    if summary.get("filtered_small"):
+                        stats += (f"<p class=hint>已按最小体积过滤 {int(summary['filtered_small']):,} 个小于 "
+                                  f"{int(summary.get('min_size_mb', 0))} MB 的视频文件。</p>")
                 if skipped_total:
                     samples = [*(summary.get("scan_warning_samples") or []), *(summary.get("fingerprint_error_samples") or [])]
                     sample_html = "".join(f"<li>{html.escape(str(s))}</li>" for s in samples[:5])
@@ -773,7 +807,38 @@ vdPoll('""" + self.px + """/progress',d=>{
             draft_note = ("<p class=hint>上次审阅的选择草稿保存在扫描 <code>"
                           + html.escape(str(drow[0])[:12]) + "…</code> 名下（可在「历次扫描」回到该页继续）；"
                           "<b>新扫描会生成新编号，不会沿用旧选择</b>。</p>")
-        parts.append("<h2>扫描范围</h2>"
+        prefs = v.read_preferences(cfg)
+        active_hw = v.select_hwaccel(cfg)
+        perf_labels = {"eco": "节能低占用", "balanced": "均衡模式", "fast": "高性能模式"}
+        if active_hw:
+            accel_note = f"GPU 硬解（{active_hw['backend'].upper()} · {active_hw['device']}）"
+        elif prefs["hwaccel"] == "cpu":
+            accel_note = "已指定仅使用 CPU 软解"
+        else:
+            accel_note = "CPU 低占用软解（未检测到可用 GPU 硬解）"
+        min_labels = {0: "不限制大小", 10: "10 MB 以上", 50: "50 MB 以上", 100: "100 MB 以上", 500: "500 MB 以上", 1024: "1 GB 以上"}
+        min_opts = "".join(
+            f"<option value='{m}'{' selected' if prefs['min_size_mb'] == m else ''}>{min_labels[m]}</option>"
+            for m in v.MIN_SIZE_OPTIONS)
+        strat_defs = (
+            ("standard", "标准查重（推荐）", "精确重复 + 画面相似；识别改名复制与不同清晰度/转码版本"),
+            ("exact", "极速查重（仅完全一致）", "只比对文件大小与字节哈希，不解码视频；零 CPU/GPU 负担，速度最快"),
+            ("deep", "深度画面相似", "放宽画面与时长容差，识别轻微裁剪、去片头或大幅压制版本"),
+        )
+        strat_html = "".join(
+            f"<label class='strategy-opt'><input type=radio name=vd-scan-strategy value='{val}'"
+            f"{' checked' if prefs['scan_mode'] == val else ''}>"
+            f"<div><strong>{title}</strong><span>{desc}</span></div></label>"
+            for val, title, desc in strat_defs)
+        parts.append("<h2>扫描方式与加速</h2>"
+                     "<div class=card>"
+                     f"<div class=strategy-grid>{strat_html}</div>"
+                     "<div class=form-row>"
+                     f"<label>忽略小视频 <select id=vd-min-size>{min_opts}</select></label>"
+                     f"<span class=hint>当前解码：{html.escape(accel_note)} · {perf_labels.get(prefs['perf_profile'], '节能低占用')} · "
+                     f"<a href='{self.px}/config'>在设置中调整</a></span>"
+                     "</div></div>"
+                     "<h2>扫描范围</h2>"
                      "<p class=hint>在「系统设置 → 应用 → 访问权限」中增删文件夹；改动后重启本应用生效。</p>"
                      + draft_note
                      + "<p class=mode-picker>"
@@ -879,12 +944,23 @@ function startScopedScan(form){
   } else if (!confirm('将扫描全部已授权文件夹，现在开始吗？')) {
     return false;
   }
+  form.querySelectorAll('input[data-dyn-scope]').forEach(el => el.remove());
+  const stratEl = document.querySelector('input[name="vd-scan-strategy"]:checked');
+  const strat = stratEl ? stratEl.value : 'standard';
+  const minEl = document.getElementById('vd-min-size');
+  const minSize = minEl ? minEl.value : '0';
+  const stratInput = document.createElement('input');
+  stratInput.type = 'hidden'; stratInput.name = 'scan_mode'; stratInput.value = strat; stratInput.dataset.dynScope = '1';
+  form.appendChild(stratInput);
+  const minInput = document.createElement('input');
+  minInput.type = 'hidden'; minInput.name = 'min_size_mb'; minInput.value = minSize; minInput.dataset.dynScope = '1';
+  form.appendChild(minInput);
   const modeInput = document.createElement('input');
-  modeInput.type = 'hidden'; modeInput.name = 'scope_mode'; modeInput.value = mode;
+  modeInput.type = 'hidden'; modeInput.name = 'scope_mode'; modeInput.value = mode; modeInput.dataset.dynScope = '1';
   form.appendChild(modeInput);
   for (const v of picked) {
     const input = document.createElement('input');
-    input.type = 'hidden'; input.name = 'scope'; input.value = v;
+    input.type = 'hidden'; input.name = 'scope'; input.value = v; input.dataset.dynScope = '1';
     form.appendChild(input);
   }
   return true;
@@ -894,20 +970,33 @@ document.querySelectorAll('form[data-scan-scope]').forEach(f => f.addEventListen
 }));
 </script>""")
         with v.state(cfg, exclusive=False) as db:
-            scans = db.execute("SELECT id,created,scope FROM scans ORDER BY created DESC LIMIT 10").fetchall()
+            scans = db.execute("SELECT id,created,scope,options FROM scans ORDER BY created DESC LIMIT 10").fetchall()
         if scans:
+            mode_badges = {
+                "exact": " <span class='badge b-ref'>极速</span>",
+                "standard": " <span class='badge b-ok'>标准</span>",
+                "deep": " <span class='badge b-warn'>深度</span>",
+            }
+            def _opt_badge(raw_opt):
+                if not raw_opt:
+                    return ""
+                try:
+                    data = json.loads(raw_opt)
+                    return mode_badges.get(data.get("mode"), "") if isinstance(data, dict) else ""
+                except (ValueError, TypeError):
+                    return ""
             rows = "".join(
                 f"<tr><td><code>{s[:12]}…</code></td><td>{created}</td>"
-                f"<td class=hint>{html.escape(scan_scope_label(cfg, json.loads(scope) if scope else None))}</td>"
+                f"<td class=hint>{html.escape(scan_scope_label(cfg, json.loads(scope) if scope else None))}{_opt_badge(opt_raw)}</td>"
                 f"<td><a class='btn ghost sm' href='{self.px}/review?scan={s}'>查看重复情况</a></td></tr>"
-                for s, created, scope in scans)
+                for s, created, scope, opt_raw in scans)
             parts.append("<h2>历次扫描</h2><table><tr><th>编号</th><th>时间</th><th>范围</th><th></th></tr>" + rows + "</table>")
         else:
             parts.append("<h2>历次扫描</h2><p class=hint>还没有扫描记录。完成第一次扫描后，这里可以查看每组重复视频。</p>")
         self.page("".join(parts), active=active or "home")
 
     # --- config ---------------------------------------------------------------
-    def get_config(self, active=""):
+    def get_config(self, qs=None, active=""):
         cfg = self.cfg_or_none()
         if cfg is None or not cfg["roots"]:
             self.get_home()
@@ -917,28 +1006,98 @@ document.querySelectorAll('form[data-scan-scope]').forEach(f => f.addEventListen
             f"<td>{'<span class=\"badge b-ok\">读写：可清理</span>' if r['role'] == 'cleanup' else '<span class=\"badge b-ref\">只读：仅参考</span>'}</td></tr>"
             for r in cfg["roots"])
         banner = ""
-        active = self.active_task()
-        if active is not None and active["type"] == "plan":
-            banner = f"<div class='card banner'><p class=m0>{ICONS_S['clock']} 清理计划正在后台生成。<a href='{self.px}/plan-status?task={active['id']}'>查看进度</a></p></div>"
+        if (qs or {}).get("saved"):
+            banner = (f"<div class='card banner'><p class=m0>{ICONS_S['done']} 解码加速与资源占用设置已保存，将在下次扫描与预览时生效。</p></div>")
+        if (qs or {}).get("cleaned"):
+            rt = (qs.get("thumbs") or ["0"])[0]
+            rp = (qs.get("previews") or ["0"])[0]
+            mb = (qs.get("mb") or ["0"])[0]
+            banner += (f"<div class='card banner'><p class=m0>{ICONS_S['done']} 已清理无用缓存：{html.escape(rt)} 个缩略图、"
+                       f"{html.escape(rp)} 个多帧预览文件（约 {html.escape(mb)} MB）。</p></div>")
+        running_task = self.active_task()
+        if running_task is not None and running_task["type"] == "plan":
+            banner += f"<div class='card banner'><p class=m0>{ICONS_S['clock']} 清理计划正在后台生成。<a href='{self.px}/plan-status?task={running_task['id']}'>查看进度</a></p></div>"
+        prefs = v.read_preferences(cfg)
+        hw_info = v.detect_hwaccel(cfg, force=bool((qs or {}).get("saved")))
+        active_hw = v.select_hwaccel(cfg)
+        if hw_info.get("available"):
+            avail_text = "、".join(
+                f"{it['backend'].upper()}（{it['device']}，{Path(it['ffmpeg']).name}）"
+                for it in hw_info["available"]
+            )
+            hw_status_html = f"<p><span class='badge b-ok'>硬件加速已就绪</span> 可用后端：{html.escape(avail_text)}</p>"
+        else:
+            notes_html = "<br>".join(html.escape(n) for n in (hw_info.get("notes") or ["未检测到可用 GPU 硬解，使用 CPU 软解"]))
+            hw_status_html = f"<p><span class='badge b-warn'>当前使用 CPU</span> {notes_html}</p>"
+        hw_opts = "".join(
+            f"<option value='{val}'{' selected' if prefs['hwaccel'] == val else ''}>{label}</option>"
+            for val, label in (
+                ("auto", "自动选择（推荐：优先 GPU 硬解，不支持自动回退 CPU）"),
+                ("vaapi", "VAAPI（Intel / AMD 核显推荐）"),
+                ("cuda", "NVIDIA CUDA（NVDEC）"),
+                ("qsv", "Intel QSV"),
+                ("cpu", "仅使用 CPU 软解"),
+            )
+        )
+        perf_opts = "".join(
+            f"<option value='{val}'{' selected' if prefs['perf_profile'] == val else ''}>{label}</option>"
+            for val, label in (
+                ("eco", "节能低占用（推荐 NAS：单解码线程 + 低 CPU/I/O 优先级，防止设备卡顿）"),
+                ("balanced", "均衡模式（2 解码线程 + 低优先级）"),
+                ("fast", "高性能模式（多解码线程，适合性能富余主机）"),
+            )
+        )
+        accel_diag = f"GPU {active_hw['backend'].upper()} ({Path(active_hw['ffmpeg']).name})" if active_hw else f"CPU ({prefs['perf_profile']})"
         self.page(
             banner +
-            "<h1>设置</h1><p class=lead>这里展示当前设置；日常使用只需关心「扫描范围」。</p>"
+            "<h1>设置</h1><p class=lead>这里展示当前授权目录、解码加速与维护工具。</p>"
             "<div class=card><h2>扫描范围</h2>"
             "<p>来自「系统设置 → 应用 → 视频查重助手 → 访问权限」：</p>"
             "<table><tr><th>文件夹</th><th>授权与含义</th></tr>" + dirs + "</table>"
             "<p class=hint>想增删文件夹或改权限？在上述设置页操作，然后到应用中心停止并启动本应用。"
             "改动后旧的扫描结果作废，需要重新扫描（已识别过的文件不会重复耗时）。</p></div>"
+            "<div class=card><h2>解码加速与性能</h2>"
+            + hw_status_html +
+            f"<form method=post action='{self.px}/preferences'>"
+            f"<div class=form-row><label>解码方式 <select name=hwaccel>{hw_opts}</select></label></div>"
+            f"<div class=form-row><label>CPU 资源占用 <select name=perf_profile>{perf_opts}</select></label></div>"
+            "<p class=hint>硬件加速开启后若遇到个别冷门视频编码无法硬解，会自动回退 CPU 软解保证扫描完成。</p>"
+            "<button class='btn sm'>保存加速与性能设置</button></form></div>"
             "<div class=card><h2>删除记录存档</h2>"
             f"<p>每次执行删除，都会在共享文件夹 <code>{html.escape(cfg.get('export_dir', ''))}</code> 留下一份"
             "<strong>删除明细记录</strong>（删了哪些文件、何时、多大），您在文件管理器里随时能查，作为事后核对依据。</p>"
-            "<p class=hint>视频预览图和扫描数据库属于应用内部数据，不在共享目录中。</p></div>"
+            "<p class=hint>视频预览图和扫描数据库属于应用内部数据，不在共享目录中。</p>"
+            f"<form method=post action='{self.px}/cache/clean' style='margin-top:10px' "
+            "data-confirm='将清理不再被已保存扫描记录引用的缩略图与多帧预览缓存（不影响指纹缓存与扫描记录），继续吗？'>"
+            "<button class='btn ghost sm'>清理无用缩略图与预览缓存</button></form></div>"
             "<h2>诊断信息</h2><div class=card><p>应用版本 <code>"
             + html.escape(v.VERSION) + "</code> · 引擎 " + html.escape(tool_versions(cfg))
+            + " · 加速 <code>" + html.escape(accel_diag) + "</code>"
             + "</p><p class=hint>运行日志（最近部分，反馈问题时请截图）：</p><pre>"
             + html.escape(self.tail_log(cfg, 25)) + "</pre></div>"
             "<details><summary>原始配置（JSON）</summary><pre>"
             + html.escape(json.dumps({k: val for k, val in sorted(cfg.items()) if not k.startswith('_')}, ensure_ascii=False, indent=2, default=str))
             + "</pre></details>", active=active or "config")
+
+    def post_preferences(self, qs):
+        cfg = self.cfg()
+        hw = (qs.get("hwaccel") or [""])[0].strip()
+        prof = (qs.get("perf_profile") or [""])[0].strip()
+        if not hw or not prof:
+            self.page(self.error_body("参数不完整", "请选择解码加速方式与资源占用档位。"), status=400, active="config")
+            return
+        v.save_preferences(cfg, {"hwaccel": hw, "perf_profile": prof})
+        v.clear_hwaccel_cache()
+        self.redirect("/config?saved=1")
+
+    def post_cache_clean(self, qs):
+        cfg = self.cfg()
+        try:
+            res = v.cleanup_orphan_cache(cfg)
+        except BlockingIOError as e:
+            raise e
+        mb = f"{res['freed_bytes'] / 2**20:.1f}"
+        self.redirect(f"/config?cleaned=1&thumbs={res['removed_thumbs']}&previews={res['removed_previews']}&mb={mb}")
 
     # --- scan / cancel ----------------------------------------------------------
     def post_scan(self, qs):
@@ -964,6 +1123,28 @@ document.querySelectorAll('form[data-scan-scope]').forEach(f => f.addEventListen
         if scope_values:
             cfg["scan_scope"] = sorted(set(scope_values))
             v.scan_scope(cfg)  # Unsafe -> 400：未知根/绝对路径/../符号链接，验证在前不占任务
+        prefs = v.read_preferences(cfg)
+        raw_strat = (qs.get("scan_mode") or [""])[0].strip()
+        raw_min = (qs.get("min_size_mb") or [""])[0].strip()
+        if raw_strat and raw_strat not in v.SCAN_MODES:
+            self.page(self.error_body("未知的扫描方式", "扫描方式参数无效，请从概览页重新选择后开始扫描。"), status=400, active="home")
+            return
+        if raw_min:
+            try:
+                min_mb = int(raw_min)
+            except ValueError:
+                min_mb = -1
+            if min_mb not in v.MIN_SIZE_OPTIONS:
+                self.page(self.error_body("无效的文件大小阈值", "最小文件大小参数无效，请从概览页重新选择。"), status=400, active="home")
+                return
+        else:
+            min_mb = prefs["min_size_mb"]
+        scan_mode = raw_strat or prefs["scan_mode"]
+        cfg["scan_mode"] = scan_mode
+        cfg["min_size_mb"] = min_mb
+        v.scan_options(cfg)
+        if raw_strat or raw_min:
+            v.save_preferences(cfg, {"scan_mode": scan_mode, "min_size_mb": min_mb})
         # §四B：配置与参数验证完成后才占用任务；检查与占用在操作锁内原子完成，
         # 忙碌判断不再依赖进程内布尔（Web 与 CLI 共用同一把锁）。
         try:
@@ -1173,7 +1354,7 @@ document.querySelectorAll('form[data-scan-scope]').forEach(f => f.addEventListen
         root_opts = "".join(f"<option value='{r['id']}'{' selected' if r['id'] == filt['root'] else ''}>"
                             f"{html.escape(r['path'])}</option>" for r in cfg["roots"])
         parts.append(
-            f"<form method=get action='{self.px}/review' class=card style='padding:14px 18px'>"
+            f"<form method=get id=filter-form action='{self.px}/review' class=card style='padding:14px 18px'>"
             f"<input type=hidden name=scan value='{scan_id}'>"
             "<div class=chain>"
             f"<label>类型 <select name=kind>{''.join([option('exact', '完全相同', filt['kind']), option('visual', '画面相似待比较', filt['kind']), option('all', '全部', filt['kind'])])}</select></label> "
@@ -1275,8 +1456,12 @@ document.querySelectorAll('form[data-scan-scope]').forEach(f => f.addEventListen
                 meta = item.get("meta", {})
                 distance = ""
                 if g["kind"] == "visual" and item.get("vhash") and len(members) > 1:
-                    other = next(m for m in members if m is not item and m.get("vhash"))
-                    distance = round(sum(v.hamming(x, y) for x, y in zip(item["vhash"], other["vhash"])) / len(v.FRAME_POSITIONS), 1)
+                    others = [m for m in members if m is not item and m.get("vhash")]
+                    if others:
+                        distance = min(
+                            round(sum(v.hamming(x, y) for x, y in zip(item["vhash"], o["vhash"])) / len(v.FRAME_POSITIONS), 1)
+                            for o in others
+                        )
                 compare_url = f"{self.px}/compare?scan={scan_id}&gid={html.escape(gid)}"
                 thumb = (f"<img src='{self.px}/thumb?scan={scan_id}&f={html.escape(k)}' loading=lazy "
                          "onerror='vdThumbFail(this)' alt='点击进入并排比较'>"
@@ -1300,26 +1485,42 @@ document.querySelectorAll('form[data-scan-scope]').forEach(f => f.addEventListen
                 button = "" if protected or live_mode else (
                     f"<button type=button class=pickbtn onclick='togglePick(this)' aria-pressed='{'true' if picked else 'false'}'>"
                     f"{'改为保留' if picked else '标记待清理'}</button>")
+                meta_line = (
+                    f"{item['stat']['size'] / 2**20:.1f} MB · 极速模式（字节完全一致）"
+                    if meta.get("skipped") else
+                    f"{item['stat']['size'] / 2**20:.1f} MB · {meta.get('duration', 0):.0f} 秒 · "
+                    f"{meta.get('width') or '?'}×{meta.get('height') or '?'}{sim}"
+                )
                 if live_mode:
                     parts.append(
                         f"<div class='{cls}'>{badge}"
                         f"{thumb}"
                         f"<span class=name title='{html.escape(item['rel'])}'>{html.escape(Path(item['rel']).name)}</span>"
-                        f"<div class=meta>{item['stat']['size'] / 2**20:.1f} MB · {meta.get('duration', 0):.0f} 秒 · "
-                        f"{meta.get('width') or '?'}×{meta.get('height') or '?'}{sim}"
+                        f"<div class=meta>{meta_line}"
                         f"<span class=path title='{html.escape(item['rel'])}'>{ICONS_S['folder']} {html.escape(root['path'] + '/' + str(Path(item['rel']).parent))}</span></div></div>")
                     continue
                 parts.append(
                     f"<div class='{cls}'>{badge}"
                     f"<a class=thumblnk href='{compare_url}' title='并排比较本组全部版本'>{thumb}</a>"
                     f"<a class=name style='text-decoration:none;color:inherit' href='{compare_url}' title='{html.escape(item['rel'])}'>{html.escape(Path(item['rel']).name)}</a>"
-                    f"<div class=meta>{item['stat']['size'] / 2**20:.1f} MB · {meta.get('duration', 0):.0f} 秒 · "
-                    f"{meta.get('width') or '?'}×{meta.get('height') or '?'}{sim}"
+                    f"<div class=meta>{meta_line}"
                     f"<span class=path title='{html.escape(item['rel'])}'>{ICONS_S['folder']} {html.escape(root['path'] + '/' + str(Path(item['rel']).parent))}</span></div>"
                     f"{button}"
                     f"<input type=checkbox name=sel value='{html.escape(k)}'{' checked' if picked else ''}"
                     f" {'disabled' if protected else ''} style='display:none'></div>")
             parts.append("</div>")
+            if not live_mode and hidden_n > 0:
+                ref_ids = {r["id"] for r in cfg["roots"] if r["role"] == "reference"}
+                hidden_inputs = []
+                for hk in g["members"][self.GROUP_MEMBER_PREVIEW:]:
+                    h_prot = hk.split(":", 1)[0] in ref_ids
+                    h_pick = hk in clean and not skip and not h_prot
+                    hidden_inputs.append(
+                        f"<input type=checkbox name=sel value='{html.escape(hk)}'"
+                        f"{' checked' if h_pick else ''}{' disabled' if h_prot else ''} "
+                        "data-hidden-pick=1 style='display:none'>"
+                    )
+                parts.append("".join(hidden_inputs))
             if hidden_n > 0:
                 parts.append(f"<div class=hint style='margin-top:10px'>本组共 {len(g['members'])} 个文件，先显示前 {len(keys_shown)} 个。"
                              f"<a href='{self._review_url(scan_id, page, filt, full=gid)}'>显示全部 {len(g['members'])} 个</a></div>")
@@ -1592,8 +1793,11 @@ document.querySelectorAll('form[data-scan-scope]').forEach(f => f.addEventListen
                         for item in previewable}
         missing = [item for item in previewable if not frames_ready[v.key(item)]]
         gen_buttons = "".join(
-            f" <button type=button class='btn ghost sm' onclick='vdGenPreview(this)' data-f='{html.escape(v.key(m))}'>"
+            f" <button type=button class='btn ghost sm gen-preview-btn' onclick='vdGenPreview(this)' data-f='{html.escape(v.key(m))}'>"
             f"生成 {html.escape(Path(m['rel']).name)} 的预览画面</button>" for m in missing)
+        if len(missing) > 1:
+            gen_buttons = (" <button type=button class='btn sm' id=gen-all-btn onclick='vdGenAllPreviews(this)'>"
+                           "一键生成本组全部预览画面</button>") + gen_buttons
         parts.append("<div class=card><h3>画面帧对比</h3>"
                      "<p class=hint>同一相对时间位置并排取样；每个视频时长不同，标注的是各自的"
                      "<b>实际时间</b>。</p>"
@@ -1658,21 +1862,47 @@ document.querySelectorAll('form[data-scan-scope]').forEach(f => f.addEventListen
                      "function vdFrameTab(btn){\n"
                      "  document.querySelectorAll('.frametabs .ftab').forEach(b=>b.classList.toggle('on',b===btn));\n"
                      "  document.querySelectorAll('.framerow').forEach(r=>r.classList.toggle('on',r.dataset.row===btn.dataset.pos));\n"
+                     "  try{sessionStorage.setItem('vdFramePos',btn.dataset.pos);}catch(e){}\n"
+                     "}\n"
+                     "(function(){try{var sp=sessionStorage.getItem('vdFramePos');if(sp){var b=document.querySelector('.frametabs .ftab[data-pos=\"'+sp+'\"]');if(b)vdFrameTab(b);}}catch(e){}})();\n"
+                     "function vdPostPreview(f){\n"
+                     "  var body=new URLSearchParams({csrf:VD_CSRF,scan:VD_SCAN,f:f});\n"
+                     "  return fetch('" + self.px + "/preview/generate',{method:'POST',"
+                     "headers:{'Content-Type':'application/x-www-form-urlencoded;charset=UTF-8'},body:body.toString()})\n"
+                     "    .then(r=>r.json().then(j=>({ok:r.ok,j:j})).catch(()=>({ok:false,j:{error:'响应不是有效的 JSON'}})));\n"
                      "}\n"
                      "function vdGenPreview(btn){  // §四C：预览生成移出 GET——缺缓存时显式点生成\n"
                      "  var orig=btn.textContent,f=btn.dataset.f;\n"
                      "  btn.disabled=true;btn.textContent='正在生成…';\n"
-                     "  var body=new URLSearchParams({csrf:VD_CSRF,scan:VD_SCAN,f:f});\n"
-                     "  fetch('" + self.px + "/preview/generate',{method:'POST',"
-                     "headers:{'Content-Type':'application/x-www-form-urlencoded;charset=UTF-8'},body:body.toString()})\n"
-                     "    .then(r=>r.json().then(j=>({ok:r.ok,j:j})).catch(()=>({ok:false,j:{error:'响应不是有效的 JSON'}})))\n"
-                     "    .then(res=>{\n"
+                     "  vdPostPreview(f).then(res=>{\n"
                      "      if(res.ok){location.reload();return;}\n"
                      "      btn.disabled=false;btn.textContent=orig;\n"
                      "      alert(res.j&&res.j.error==='busy'?'另一项后台任务或预览生成正在占用，请稍后再试'\n"
                      "        :'生成失败：'+(res.j&&res.j.error||'请刷新页面后重试'));\n"
                      "    })\n"
                      "    .catch(()=>{btn.disabled=false;btn.textContent=orig;alert('网络错误，未能生成预览');});\n"
+                     "}\n"
+                     "async function vdGenAllPreviews(btn){\n"
+                     "  var btns=Array.from(document.querySelectorAll('.gen-preview-btn'));\n"
+                     "  if(!btns.length)return;\n"
+                     "  var orig=btn.textContent;\n"
+                     "  btn.disabled=true;btns.forEach(b=>b.disabled=true);\n"
+                     "  try{\n"
+                     "    for(var i=0;i<btns.length;i++){\n"
+                     "      btn.textContent='正在生成 ('+(i+1)+'/'+btns.length+')…';\n"
+                     "      var res=await vdPostPreview(btns[i].dataset.f);\n"
+                     "      if(!res.ok){\n"
+                     "        alert(res.j&&res.j.error==='busy'?'另一项后台任务或预览生成正在占用，请稍后再试'\n"
+                     "          :'生成失败：'+(res.j&&res.j.error||'请刷新页面后重试'));\n"
+                     "        btn.disabled=false;btn.textContent=orig;btns.forEach(b=>b.disabled=false);\n"
+                     "        return;\n"
+                     "      }\n"
+                     "    }\n"
+                     "    location.reload();\n"
+                     "  }catch(e){\n"
+                     "    btn.disabled=false;btn.textContent=orig;btns.forEach(b=>b.disabled=false);\n"
+                     "    alert('网络错误，未能生成预览');\n"
+                     "  }\n"
                      "}\n"
                      "</script>")
         self.page("".join(parts), active="review")
@@ -1818,6 +2048,8 @@ document.querySelectorAll('form[data-scan-scope]').forEach(f => f.addEventListen
             try:
                 with v.state(cfg, exclusive=False) as db:
                     groups = v.load_groups(db, scan_id)
+                    scan_opts = v.load_scan_options(db, scan_id)
+                    max_dist, tol = v.match_params(scan_opts)
                     touched = [g for g in groups if (draft["groups"].get(g["gid"]) or {}).get("clean")]
                     wanted = {k for g in touched for k in g["members"]}
                     captured = v.load_files(db, cfg, scan_id, wanted) if wanted else {}
@@ -1827,7 +2059,7 @@ document.querySelectorAll('form[data-scan-scope]').forEach(f => f.addEventListen
                     members = [captured[k] for k in g["members"]]
                     keepers = [m for m in members if v.key(m) not in clean]
                     for k in sorted(clean):
-                        if not any(v.pair_match(captured[k], kept) for kept in keepers):
+                        if not any(v.pair_match(captured[k], kept, max_distance=max_dist, tolerance=tol) for kept in keepers):
                             problems.append(f"{g['gid']} 的 {k}: 没有仍被保留的直接匹配对象"
                                             "（画面相似组按链式归组，不保证两两相似），请把它改为保留或另选保留对象")
             except (v.Unsafe, OSError, ValueError, KeyError) as e:
@@ -1884,6 +2116,10 @@ document.querySelectorAll('form[data-scan-scope]').forEach(f => f.addEventListen
             root = roots.get(m.get("root")) or {"path": "已移除的目录 " + str(m.get("root"))}
             return html.escape(str(Path(root["path"]) / Path(m.get("rel", "")).parent))
 
+        def rel_sub(rel):
+            name = Path(rel).name
+            return f"<span class=dir title='{html.escape(rel)}'>{html.escape(rel)}</span>" if rel and rel != name else ""
+
         out = []
         for i, g in enumerate(doc.get("groups", []), 1):
             dels, keeps = g.get("delete", []), g.get("keep", [])
@@ -1905,15 +2141,15 @@ document.querySelectorAll('form[data-scan-scope]').forEach(f => f.addEventListen
                 else:
                     basis = "—"
                 keep_name = Path((match.get("keep") or ":").split(":", 1)[1]).name if match.get("keep") else "—"
+                rel = m.get("rel", "")
                 rows.append(f"<tr><td><span class='badge b-err'>清理</span></td>"
-                            f"<td><b>{html.escape(Path(m.get('rel', '')).name)}</b>"
-                            f"<span class=dir title='{html.escape(m.get('rel', ''))}'>{html.escape(m.get('rel', ''))}</span></td>"
+                            f"<td><b>{html.escape(Path(rel).name)}</b>{rel_sub(rel)}</td>"
                             f"<td>{where(m)}</td><td>{m.get('stat', {}).get('size', 0) / 2**20:.1f} MB</td>"
                             f"<td>{basis}（保留：{html.escape(keep_name)}）</td></tr>")
             for m in keeps:
+                rel = m.get("rel", "")
                 rows.append(f"<tr><td><span class='badge b-ok'>保留</span></td>"
-                            f"<td>{html.escape(Path(m.get('rel', '')).name)}"
-                            f"<span class=dir title='{html.escape(m.get('rel', ''))}'>{html.escape(m.get('rel', ''))}</span></td>"
+                            f"<td>{html.escape(Path(rel).name)}{rel_sub(rel)}</td>"
                             f"<td>{where(m)}</td><td>{m.get('stat', {}).get('size', 0) / 2**20:.1f} MB</td><td>—</td></tr>")
             out.append(f"<div class=card><h3>第 {i} 组 · {kind_badge} 清理 {len(dels)} 个 / 保留 {len(keeps)} 个</h3>"
                        + note_html +
@@ -2044,11 +2280,13 @@ document.querySelectorAll('form[data-scan-scope]').forEach(f => f.addEventListen
             task_q = "?task=" + task["id"] if task else ""
             if view["running"]:
                 done, total = view["done"], view["total"]
+                cur_text = (task or {}).get("current") or ""
                 init_pct = min(99, int(done * 100 / total)) if total else 0
                 status_html = ("<div class=card id=planbox><h3><span class='status-dot d-run'></span>"
                                "正在生成清理计划</h3>"
                                f"<div class=bar><div id=pl-bar style='width:{init_pct}%'></div></div>"
-                               f"<p class=hint>已核对 <span id=pl-done>{done}</span> / <span id=pl-total>{total}</span> 个文件。"
+                               f"<p class=hint>已核对 <span id=pl-done>{done}</span> / <span id=pl-total>{total}</span> 个文件"
+                               f"（当前：<span id=pl-cur>{html.escape(cur_text)}</span>）。"
                                "完成后本页自动跳到确认页。</p></div>"
                                """<script>
 vdPoll('""" + self.px + """/plan-status""" + task_q + """',st=>{
@@ -2056,6 +2294,7 @@ vdPoll('""" + self.px + """/plan-status""" + task_q + """',st=>{
   document.getElementById('pl-done').textContent=done.toLocaleString();
   document.getElementById('pl-total').textContent=total.toLocaleString();
   document.getElementById('pl-bar').style.width=(total?Math.min(99,Math.round(done*100/total)):0)+'%';
+  const cur=document.getElementById('pl-cur');if(cur)cur.textContent=st.current||'';
 },st=>{
   if(st.error){location.reload();return true;}
   if(!st.running){
@@ -2113,7 +2352,9 @@ vdPoll('""" + self.px + """/plan-status""" + task_q + """',st=>{
                                    f"<a class='btn ghost' href='{self.px}/'>返回概览</a></p>")
             self.page("<h1>清理计划生成状态</h1>" + status_html, active="home")
             return
-        self.json_out(view)
+        out_json = dict(view)
+        out_json["current"] = (task or {}).get("current") or ""
+        self.json_out(out_json)
 
     def get_apply(self, qs):
         # §四B：GET 只读取，不触发核验工作。旧实现在此同步跑 v.apply 预演——
@@ -2131,7 +2372,8 @@ vdPoll('""" + self.px + """/plan-status""" + task_q + """',st=>{
             self.page(self.error_body("确认信息不匹配", "确认值必须与计划编号完全一致；请从计划确认页操作。"), status=400, active="home")
             return
         cfg = self.cfg()
-        # §四B：确认校验通过后原子占用任务；删除执行与扫描/计划共用互斥入口。
+        v.validate_apply_preconditions(cfg, plan_id, execute=True, confirm=confirm)
+        # §四B：确认与计划校验通过后原子占用任务；删除执行与扫描/计划共用互斥入口。
         try:
             task = tasks.claim(cfg, "apply", plan_id=plan_id)
         except tasks.Busy as busy:
@@ -2308,7 +2550,10 @@ vdPoll('""" + self.px + """/apply-status""" + task_q + """',st=>{
                   + "".join(rows) +
                   f"<tr><td colspan=3>合计（同一文件系统只计一次）</td><td>{delta / 2**20:+,.0f} MB</td></tr></tbody></table>"
                   "<p>删除日志（每一步的详细记录）：<code>" + html.escape(str(r.get("journal", ""))) + "</code></p>"
-                  "<p class=hint>释放量按文件大小累计估算；剩余空间以各文件系统回报为准（快照等机制可能延迟释放）。"
+                  + (f"<p>共享目录删除明细（文件管理器随时可查）：<code>{html.escape(str(r['export_report']))}</code></p>"
+                     if r.get("export_report") else "")
+                  + (f"<p class=hint>{html.escape(str(r['export_error']))}</p>" if r.get("export_error") else "")
+                  + "<p class=hint>释放量按文件大小累计估算；剩余空间以各文件系统回报为准（快照等机制可能延迟释放）。"
                   "之后再次扫描，这些文件不会再出现。</p></div>"
                   f"<p><a class=btn href='{self.px}/'>返回概览</a></p>", active="home")
 
@@ -2405,9 +2650,9 @@ def _reconcile_on_start(config_path):
     except (OSError, ValueError):
         return  # 配置不可读：首页呈现引导，不阻断启动
     settled = tasks.reconcile(cfg)
-    if settled:
+    if (settled or tasks.lock_free(cfg)) and tasks.active(cfg) is None:
         progress = v.read_progress(cfg) or {}
-        if progress.get("phase") in {"fingerprint", "planning", "applying"} and tasks.active(cfg) is None:
+        if progress.get("phase") in {"discover", "fingerprint", "grouping", "planning", "applying"}:
             progress["phase"] = "interrupted"
             v.write_progress(cfg, progress)
 

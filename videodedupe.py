@@ -2023,6 +2023,15 @@ def plan(cfg, scan_id, selections):
         plan_total = sum(len(g["members"]) for g in touched)
         plan_done = 0
         last_plan_tick = [0.0]
+
+        def check_plan_stop():
+            # 只读计划按任务 ID 停止，不触碰扫描的 cancel.flag。
+            row = db.execute("SELECT status FROM tasks WHERE id=?", (task["id"],)).fetchone()
+            if not row or row[0] != tasks.RUNNING:
+                tasks.finish(cfg, tasks.INTERRUPTED, error="计划生成已停止")
+                raise Cancelled("计划生成已停止")
+
+        check_plan_stop()
         write_progress(cfg, {"scan_id": scan_id, "phase": "planning", "done": 0, "total": plan_total,
                              "current": "", "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
         for group in groups:
@@ -2034,6 +2043,7 @@ def plan(cfg, scan_id, selections):
                 plan_done += 1
                 now = time.monotonic()
                 if plan_done == 1 or plan_done == plan_total or now - last_plan_tick[0] >= 0.4:
+                    check_plan_stop()
                     last_plan_tick[0] = now
                     write_progress(cfg, {"scan_id": scan_id, "phase": "planning", "done": plan_done, "total": plan_total,
                                          "current": key(item), "started": ""})
@@ -2155,6 +2165,7 @@ def plan(cfg, scan_id, selections):
         plan_id = digest(payload)
         document = {"id": plan_id, **payload}
         directory = Path(cfg["state_dir"])
+        check_plan_stop()
         atomic_json(directory / f"{plan_id}.plan.json", document)
         # §四F 业务状态与报告状态分离：签名计划已落盘即业务成功；审核报告写
         # export_dir 失败（不可写等）只降级说明，不把已成立的计划记为失败。

@@ -176,6 +176,19 @@ def latest(cfg, ttype):
         return None
 
 
+def completed_apply(cfg, plan_id):
+    """按计划查已成功执行的任务，避免旧确认页再次提示删除。"""
+    if not plan_id:
+        return None
+    with _db(cfg) as db:
+        return _row(db, "SELECT id FROM tasks WHERE type='apply' AND plan_id=? "
+                        "AND status='success' ORDER BY rowid DESC LIMIT 1", (plan_id,))
+
+
+def stale(task):
+    return _now() - (task["updated_ts"] or 0) > STALE_AFTER
+
+
 def claim(cfg, ttype, scan_id="", plan_id=""):
     """检查与占用原子完成：独占操作锁期间查活跃任务并落 running 行。
 
@@ -184,13 +197,14 @@ def claim(cfg, ttype, scan_id="", plan_id=""):
     指向该行，引擎入口 tasks.run 据此收养，不重复占用。"""
     if ttype not in TYPES:
         raise ValueError(f"未知任务类型: {ttype!r}")
+    current = None
     task_id = uuid.uuid4().hex
     try:
         with oplock(cfg):
             with _db(cfg) as db:
                 current = _row(db, "SELECT * FROM tasks WHERE status IN ('running','stopping')"
                                    " ORDER BY updated_ts DESC, rowid DESC LIMIT 1")
-                if current and _now() - (current["updated_ts"] or 0) > STALE_AFTER:
+                if current and stale(current):
                     # 锁此刻由本调用持有：活跃行属主若还活着必然持有锁，故超时即死。
                     if current["type"] == "apply":
                         # §5B：stale 清理行的执行结果不确定，与其余入口共用 apply_outcome 定级。
